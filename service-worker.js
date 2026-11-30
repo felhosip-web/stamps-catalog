@@ -7,6 +7,7 @@ const APP_SHELL = [
   './app.js',
   './db.js',
   './export.js',
+  './zip-worker.js',
   './version.js',
   './manifest.json',
   './icons/icon.svg',
@@ -67,7 +68,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('./index.html') || caches.match('./'))
+        .catch(() => caches.match('./index.html', { cacheName: CACHE_NAME }) || caches.match('./', { cacheName: CACHE_NAME }))
     );
     return;
   }
@@ -82,7 +83,7 @@ self.addEventListener('fetch', (event) => {
   if (!isSameOrigin && !isCdnAsset) return;
 
   event.respondWith(
-    caches.match(request).then((cached) => {
+    caches.match(request, { cacheName: CACHE_NAME }).then((cached) => {
       const fetchPromise = fetch(request)
         .then((networkResponse) => {
           if (networkResponse && (networkResponse.ok || networkResponse.type === 'opaque')) {

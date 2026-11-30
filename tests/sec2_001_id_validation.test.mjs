@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installNodeWebWorker } from './helpers/node-web-worker.mjs';
 
 const localFflateUrl = pathToFileURL(path.resolve(process.cwd(), 'node_modules/fflate/esm/browser.js')).href;
 registerHooks({
@@ -336,6 +337,7 @@ const idbHarness = createIdbHarness();
 const localStorageMock = createStorageMock();
 globalThis.indexedDB = idbHarness.indexedDB;
 globalThis.localStorage = localStorageMock;
+installNodeWebWorker();
 
 const dbMod = await import('../db.js');
 const exportMod = await import('../export.js');

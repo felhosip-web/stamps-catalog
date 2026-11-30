@@ -3,6 +3,7 @@ import { randomFillSync } from 'node:crypto';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installNodeWebWorker } from './helpers/node-web-worker.mjs';
 
 const localFflateUrl = pathToFileURL(path.resolve(process.cwd(), 'node_modules/fflate/esm/browser.js')).href;
 registerHooks({
@@ -316,9 +317,11 @@ const idbHarness = createIdbHarness();
 const localStorageMock = createStorageMock();
 globalThis.indexedDB = idbHarness.indexedDB;
 globalThis.localStorage = localStorageMock;
+installNodeWebWorker();
 
 const dbMod = await import('../db.js');
 const exportMod = await import('../export.js');
+const workerMod = await import('../zip-worker.js');
 const fflate = await exportMod.loadFflate();
 
 const makeBlob = (text, type = 'image/jpeg') => new Blob([new TextEncoder().encode(text)], { type });
@@ -792,7 +795,7 @@ test('SEC2-002-13: Proves terminate() stops subsequent inner.push() calls (not j
     UnzipInflate: SpiedUnzipInflate
   };
 
-  const { TerminableUnzipPassThrough, TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(spiedFflate);
+  const { TerminableUnzipPassThrough, TerminableUnzipInflate } = workerMod.createTerminableZipDecoders(spiedFflate);
   assert.equal(typeof TerminableUnzipPassThrough.prototype.terminate, 'function');
   assert.equal(typeof TerminableUnzipInflate.prototype.terminate, 'function');
 
@@ -891,7 +894,7 @@ test('SEC2-002-13: Proves terminate() stops subsequent inner.push() calls (not j
 // 15. Measure sync Inflate.push() non-interruptibility & worst-case 8 KiB DEFLATE chunk burst amplification
 test('SEC2-002-15: Measures sync Inflate.push() non-interruptibility mid-call and worst-case 8 KiB chunk burst overshoot', async () => {
   await clearDbState();
-  const { TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(fflate);
+  const { TerminableUnzipInflate } = workerMod.createTerminableZipDecoders(fflate);
 
   // Build 24 MiB of zeros compressed at level 9 (~24 KiB compressed): maximum DEFLATE run-length amplification (~1024x-1032x)
   const zeros24M = new Uint8Array(24 * 1024 * 1024);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installNodeWebWorker } from './helpers/node-web-worker.mjs';
 
 // Map external CDN fflate import to locally installed fflate ESM module for offline verification
 const localFflateUrl = pathToFileURL(path.resolve(process.cwd(), 'node_modules/fflate/esm/browser.js')).href;
@@ -353,6 +354,7 @@ const idbHarness = createIdbHarness();
 const localStorageMock = createStorageMock();
 globalThis.indexedDB = idbHarness.indexedDB;
 globalThis.localStorage = localStorageMock;
+installNodeWebWorker();
 
 const dbMod = await import('../db.js');
 const exportMod = await import('../export.js');
