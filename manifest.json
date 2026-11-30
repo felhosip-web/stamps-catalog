@@ -1,0 +1,33 @@
+{
+  "id": "./",
+  "name": "Bélyegtár — Bélyeggyűjtemény-nyilvántartó",
+  "short_name": "Bélyegtár",
+  "description": "Offline működő, mobilra optimalizált magyar nyelvű bélyeggyűjtemény-nyilvántartó alkalmazás.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#A62C2B",
+  "background_color": "#F7F5F0",
+  "lang": "hu",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

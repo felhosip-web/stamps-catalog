@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="hu">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Bélyegtár — Bélyeggyűjtemény-nyilvántartó</title>
+    <meta
+      name="description"
+      content="Offline működő, mobilra optimalizált magyar nyelvű bélyeggyűjtemény-nyilvántartó webalkalmazás."
+    />
+    <meta property="og:title" content="Bélyegtár — Bélyeggyűjtemény-nyilvántartó" />
+    <meta
+      property="og:description"
+      content="Offline működő, mobilra optimalizált magyar nyelvű bélyeggyűjtemény-nyilvántartó webalkalmazás."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#F7F5F0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121110" media="(prefers-color-scheme: dark)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Bélyegtár" />
+
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="top-bar-inner">
+          <div class="top-bar-brand">
+            <img src="./icons/icon.svg" alt="" class="brand-mark" width="26" height="26" />
+            <span class="brand-title">Bélyegtár</span>
+          </div>
+          <div class="top-bar-actions">
+            <span id="offline-indicator" class="offline-note" hidden>Offline mód</span>
+            <button
+              type="button"
+              id="top-install-btn"
+              class="btn btn-secondary btn-compact"
+              hidden
+            >
+              Telepítés
+            </button>
+            <button
+              type="button"
+              id="top-new-btn"
+              class="btn btn-primary btn-compact"
+            >
+              + Új tétel
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content" tabindex="-1">
+        <div id="backup-reminder-banner" class="reminder-banner" role="region" aria-label="Mentési emlékeztető" hidden>
+          <div class="reminder-text">
+            <strong>Biztonsági mentés javasolt</strong>
+            <span>Több mint 7 napja nem készült export a legutóbbi módosítás óta.</span>
+          </div>
+          <div class="reminder-actions">
+            <button type="button" id="reminder-export-btn" class="btn btn-primary btn-compact">
+              Mentés most
+            </button>
+            <button type="button" id="reminder-dismiss-btn" class="btn btn-ghost btn-compact" aria-label="Emlékeztető elrejtése">
+              Később
+            </button>
+          </div>
+        </div>
+
+        <section id="view-list" class="view" aria-labelledby="heading-list">
+          <div class="section-header">
+            <div>
+              <h1 id="heading-list" class="page-title">Gyűjtemény</h1>
+              <p id="list-subtitle" class="page-subtitle">0 tétel · 0 db</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Nézet választása">
+              <button
+                type="button"
+                id="mode-items-btn"
+                class="segmented-btn is-active"
+                role="tab"
+                aria-selected="true"
+              >
+                Tételek
+              </button>
+              <button
+                type="button"
+                id="mode-series-btn"
+                class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+              >
+                Sorozatok
+              </button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                type="search"
+                id="search-input"
+                class="input search-input"
+                placeholder="Keresés névre, sorozatra, katalógusra, ID-ra…"
+                autocomplete="off"
+              />
+              <button type="button" id="search-clear-btn" class="icon-clear-btn" aria-label="Keresés törlése" hidden>
+                ×
+              </button>
+            </div>
+
+            <div class="filters-grid">
+              <label class="filter-field">
+                <span class="sr-only">Típus szűrő</span>
+                <select id="filter-type" class="select">
+                  <option value="">Minden típus</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="sr-only">Állapot szűrő</span>
+                <select id="filter-condition" class="select">
+                  <option value="">Minden állapot</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="sr-only">Sorozat szűrő</span>
+                <select id="filter-series" class="select">
+                  <option value="">Minden sorozat</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="sr-only">Rendezés</span>
+                <select id="sort-select" class="select">
+                  <option value="modositva-desc">Legutóbb módosítva</option>
+                  <option value="id-desc">Azonosító (csökkenő)</option>
+                  <option value="id-asc">Azonosító (növekvő)</option>
+                  <option value="ev-desc">Évszám (csökkenő)</option>
+                  <option value="ev-asc">Évszám (növekvő)</option>
+                  <option value="nev-asc">Megnevezés (A–Z)</option>
+                  <option value="ertek-desc">Becsült érték (csökkenő)</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="active-filters-bar" class="active-filters-bar" hidden>
+              <span id="active-filters-text" class="muted-text"></span>
+              <button type="button" id="reset-filters-btn" class="link-btn">Szűrők törlése</button>
+            </div>
+          </div>
+
+          <div id="stamp-list-container" class="stamp-grid" aria-live="polite"></div>
+          <div id="series-list-container" class="series-list" hidden></div>
+
+          <div id="empty-state" class="empty-state" hidden>
+            <div class="empty-stamp-frame" aria-hidden="true">
+              <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="10" y="10" width="44" height="44" rx="4" stroke-dasharray="4 3" />
+                <rect x="17" y="17" width="30" height="30" rx="2" />
+                <path d="M22 40l8-9 6 6 5-5 5 8" />
+                <circle cx="27" cy="25" r="2.5" />
+              </svg>
+            </div>
+            <h2 id="empty-state-title" class="empty-title">Még nincs rögzített bélyeg</h2>
+            <p id="empty-state-desc" class="empty-desc">
+              Kezdd el a gyűjteményed katalogizálását az első bélyeg fotójával és adataival, vagy tölts vissza korábbi mentést a Beállításokban.
+            </p>
+            <div class="empty-actions">
+              <button type="button" id="empty-add-btn" class="btn btn-primary">Első bélyeg felvitele</button>
+              <button type="button" id="empty-reset-btn" class="btn btn-secondary" hidden>Szűrők törlése</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-form" class="view" aria-labelledby="heading-form" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="heading-form" class="page-title">Új bélyeg</h1>
+              <p class="page-subtitle">
+                Azonosító: <span id="form-id-display" class="mono-id">B0001</span> (automatikus)
+              </p>
+            </div>
+            <button type="button" id="form-cancel-top-btn" class="btn btn-ghost">Mégse</button>
+          </div>
+
+          <form id="stamp-form" class="stamp-form" novalidate>
+            <div class="form-card">
+              <h2 class="card-heading">Fényképek</h2>
+              <p class="helper-text">A képek mentés előtt automatikusan legfeljebb 800 px hosszabb oldalra és JPEG formátumba méreteződnek.</p>
+
+              <div class="photo-grid">
+                <div class="photo-slot">
+                  <div class="photo-slot-header">
+                    <span class="field-label">Előlap</span>
+                    <span id="front-photo-meta" class="muted-meta"></span>
+                  </div>
+                  <div id="front-preview-box" class="photo-preview-box">
+                    <img id="front-preview-img" class="photo-preview-img" alt="Előlap előnézet" hidden />
+                    <span id="front-preview-placeholder" class="photo-placeholder">Nincs kép</span>
+                  </div>
+                  <div class="photo-buttons">
+                    <label class="btn btn-primary photo-trigger-btn">
+                      <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                        <circle cx="12" cy="13" r="4" />
+                      </svg>
+                      <span>Fotó</span>
+                      <input type="file" id="front-camera-input" accept="image/*" capture="environment" class="sr-only" />
+                    </label>
+                    <label class="btn btn-secondary photo-trigger-btn">
+                      <span>Galéria</span>
+                      <input type="file" id="front-file-input" accept="image/*" class="sr-only" />
+                    </label>
+                    <button type="button" id="front-remove-btn" class="btn btn-ghost btn-danger-text" hidden>
+                      Törlés
+                    </button>
+                  </div>
+                </div>
+
+                <div class="photo-slot">
+                  <div class="photo-slot-header">
+                    <span class="field-label">Hátoldal (opcionális)</span>
+                    <span id="back-photo-meta" class="muted-meta"></span>
+                  </div>
+                  <div id="back-preview-box" class="photo-preview-box">
+                    <img id="back-preview-img" class="photo-preview-img" alt="Hátoldal előnézet" hidden />
+                    <span id="back-preview-placeholder" class="photo-placeholder">Nincs hátoldali kép</span>
+                  </div>
+                  <div class="photo-buttons">
+                    <label class="btn btn-secondary photo-trigger-btn">
+                      <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                        <circle cx="12" cy="13" r="4" />
+                      </svg>
+                      <span>Hátoldal fotó</span>
+                      <input type="file" id="back-camera-input" accept="image/*" capture="environment" class="sr-only" />
+                    </label>
+                    <label class="btn btn-secondary photo-trigger-btn">
+                      <span>Galéria</span>
+                      <input type="file" id="back-file-input" accept="image/*" class="sr-only" />
+                    </label>
+                    <button type="button" id="back-remove-btn" class="btn btn-ghost btn-danger-text" hidden>
+                      Törlés
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-card">
+              <h2 class="card-heading">Bélyeg adatai</h2>
+              <div class="form-grid">
+                <div class="form-field form-field-full">
+                  <label for="field-megnevezes" class="field-label">Megnevezés *</label>
+                  <input
+                    type="text"
+                    id="field-megnevezes"
+                    class="input"
+                    required
+                    placeholder="pl. Kossuth Lajos 1 Ft"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label for="field-ev" class="field-label">Év</label>
+                  <input
+                    type="text"
+                    id="field-ev"
+                    class="input tabular"
+                    inputmode="numeric"
+                    placeholder="pl. 1956"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label for="field-db" class="field-label">Darabszám (db)</label>
+                  <div class="stepper">
+                    <button type="button" id="db-minus-btn" class="stepper-btn" aria-label="Darabszám csökkentése">−</button>
+                    <input
+                      type="number"
+                      id="field-db"
+                      class="input stepper-input tabular"
+                      min="1"
+                      step="1"
+                      value="1"
+                      inputmode="numeric"
+                    />
+                    <button type="button" id="db-plus-btn" class="stepper-btn" aria-label="Darabszám növelése">+</button>
+                  </div>
+                </div>
+
+                <div class="form-field form-field-full">
+                  <label for="field-sorozatNeve" class="field-label">Sorozat neve</label>
+                  <input
+                    type="text"
+                    id="field-sorozatNeve"
+                    class="input"
+                    list="series-datalist"
+                    placeholder="pl. Nagy magyarok"
+                  />
+                  <datalist id="series-datalist"></datalist>
+                </div>
+
+                <div class="form-field">
+                  <label for="field-tipus" class="field-label">Típus</label>
+                  <select id="field-tipus" class="select"></select>
+                </div>
+
+                <div class="form-field">
+                  <label for="field-allapot" class="field-label">Állapot</label>
+                  <select id="field-allapot" class="select"></select>
+                </div>
+
+                <div class="form-field">
+                  <label for="field-katalogusszam" class="field-label">Katalógusszám</label>
+                  <input
+                    type="text"
+                    id="field-katalogusszam"
+                    class="input"
+                    placeholder="pl. Mi 1420 / MBF 112"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label for="field-blokkSorszam" class="field-label">Blokk sorszám</label>
+                  <input
+                    type="text"
+                    id="field-blokkSorszam"
+                    class="input"
+                    placeholder="pl. 004281"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label for="field-hely" class="field-label">Tárolási hely</label>
+                  <input
+                    type="text"
+                    id="field-hely"
+                    class="input"
+                    placeholder="pl. 2. album / 14. oldal"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label for="field-becsultErtek" class="field-label">Becsült érték (Ft)</label>
+                  <input
+                    type="number"
+                    id="field-becsultErtek"
+                    class="input tabular"
+                    min="0"
+                    step="any"
+                    inputmode="decimal"
+                    placeholder="pl. 2500"
+                  />
+                </div>
+
+                <div class="form-field form-field-full">
+                  <label for="field-megjegyzes" class="field-label">Megjegyzés</label>
+                  <textarea
+                    id="field-megjegyzes"
+                    class="textarea"
+                    rows="3"
+                    placeholder="Vízjel, fogazat, színárnyalat, beszerzés forrása…"
+                  ></textarea>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="button" id="form-cancel-btn" class="btn btn-secondary">Mégse</button>
+              <button type="submit" id="form-save-btn" class="btn btn-primary">Mentés</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="view-summary" class="view" aria-labelledby="heading-summary" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="heading-summary" class="page-title">Összesítő</h1>
+              <p class="page-subtitle">Gyűjteményi statisztika és bontás</p>
+            </div>
+          </div>
+
+          <div id="summary-kpis" class="kpi-grid"></div>
+          <div id="summary-secondary" class="secondary-kpis"></div>
+          <div id="summary-breakdowns" class="breakdown-grid"></div>
+        </section>
+
+        <section id="view-settings" class="view" aria-labelledby="heading-settings" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="heading-settings" class="page-title">Beállítások</h1>
+              <p class="page-subtitle">Listák, mentés és visszatöltés</p>
+            </div>
+          </div>
+
+          <div class="settings-stack">
+            <article class="settings-card">
+              <h2 class="card-heading">Exportálás (biztonsági mentés)</h2>
+              <p class="helper-text">
+                A CSV fájl UTF-8 BOM kódolással és pontosvesszővel készül (Excel/LibreOffice-kompatibilis). A képek ZIP archívumban, azonosító szerinti fájlnévvel (<code class="inline-code">B0001.jpg</code>) kerülnek mentésre.
+              </p>
+              <p id="last-export-status" class="status-line"></p>
+              <div class="button-row">
+                <button type="button" id="export-all-btn" class="btn btn-primary">
+                  Teljes mentés (CSV + Képek ZIP)
+                </button>
+                <button type="button" id="export-csv-btn" class="btn btn-secondary">
+                  Csak CSV
+                </button>
+                <button type="button" id="export-zip-btn" class="btn btn-secondary">
+                  Csak képek ZIP
+                </button>
+              </div>
+            </article>
+
+            <article class="settings-card">
+              <h2 class="card-heading">Importálás (visszatöltés)</h2>
+              <p class="helper-text">
+                Válaszd ki a korábban mentett CSV fájlt és opcionálisan a képeket tartalmazó ZIP archívumot.
+              </p>
+              <div class="import-inputs">
+                <label class="file-picker-box">
+                  <span class="field-label">CSV adatfájl</span>
+                  <input type="file" id="import-csv-input" accept=".csv,text/csv" class="file-input" />
+                </label>
+                <label class="file-picker-box">
+                  <span class="field-label">Képek ZIP archívum (opcionális)</span>
+                  <input type="file" id="import-zip-input" accept=".zip,application/zip" class="file-input" />
+                </label>
+              </div>
+              <div class="import-mode-group" role="radiogroup" aria-label="Importálás módja">
+                <label class="radio-row">
+                  <input type="radio" name="import-mode" value="merge" checked />
+                  <span>Összefésülés (meglévők frissítése azonosító alapján)</span>
+                </label>
+                <label class="radio-row">
+                  <input type="radio" name="import-mode" value="replace" />
+                  <span>Teljes csere (jelenlegi adatok törlése import előtt)</span>
+                </label>
+              </div>
+              <div class="button-row">
+                <button type="button" id="import-run-btn" class="btn btn-primary">
+                  Importálás indítása
+                </button>
+              </div>
+            </article>
+
+            <div class="settings-two-col">
+              <article class="settings-card">
+                <div class="card-heading-row">
+                  <h2 class="card-heading">Típusok listája</h2>
+                  <button type="button" id="reset-types-btn" class="link-btn">Alapértelmezett</button>
+                </div>
+                <ul id="settings-types-list" class="editable-list"></ul>
+                <form id="add-type-form" class="inline-add-form">
+                  <input type="text" id="new-type-input" class="input" placeholder="Új típus neve…" required />
+                  <button type="submit" class="btn btn-secondary">Hozzáadás</button>
+                </form>
+              </article>
+
+              <article class="settings-card">
+                <div class="card-heading-row">
+                  <h2 class="card-heading">Állapotok listája</h2>
+                  <button type="button" id="reset-conditions-btn" class="link-btn">Alapértelmezett</button>
+                </div>
+                <ul id="settings-conditions-list" class="editable-list"></ul>
+                <form id="add-condition-form" class="inline-add-form">
+                  <input type="text" id="new-condition-input" class="input" placeholder="Új állapot neve…" required />
+                  <button type="submit" class="btn btn-secondary">Hozzáadás</button>
+                </form>
+              </article>
+            </div>
+
+            <article class="settings-card">
+              <h2 class="card-heading">Alkalmazás és tárhely</h2>
+              <p id="storage-persist-status" class="status-line"></p>
+              <div id="pwa-install-box" class="button-row">
+                <button type="button" id="settings-install-btn" class="btn btn-secondary" hidden>
+                  Telepítés a kezdőképernyőre
+                </button>
+                <button type="button" id="settings-ios-guide-btn" class="btn btn-secondary" hidden>
+                  Telepítési útmutató (iPhone / iPad)
+                </button>
+                <span id="pwa-installed-note" class="muted-text" hidden>
+                  Az alkalmazás telepített módban fut.
+                </span>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+
+      <nav class="bottom-nav" aria-label="Fő navigáció">
+        <button type="button" class="nav-btn is-active" data-nav="list" aria-current="page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M7 8h10M7 12h10M7 16h6" />
+          </svg>
+          <span>Lista</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="new">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 8v8M8 12h8" />
+          </svg>
+          <span>Új</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="summary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 19V5M9 19v-6M14 19V9M19 19v-9" />
+          </svg>
+          <span>Összesítő</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>Beállítások</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Detail Modal / Sheet -->
+    <div id="detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="detail-title" hidden>
+      <div class="modal-sheet">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="modal-header">
+          <div>
+            <span id="detail-id" class="mono-id"></span>
+            <h2 id="detail-title" class="modal-title"></h2>
+          </div>
+          <button type="button" id="detail-close-btn" class="icon-close-btn" aria-label="Bezárás">×</button>
+        </div>
+        <div id="detail-body" class="modal-body"></div>
+        <div class="modal-footer">
+          <button type="button" id="detail-copy-btn" class="btn btn-secondary">Másolás új tételként</button>
+          <button type="button" id="detail-edit-btn" class="btn btn-primary">Szerkesztés</button>
+          <button type="button" id="detail-delete-btn" class="btn btn-danger">Törlés</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirmation Dialog -->
+    <div id="confirm-modal" class="modal-backdrop modal-center" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+      <div class="dialog-card">
+        <h2 id="confirm-title" class="dialog-title">Megerősítés</h2>
+        <p id="confirm-message" class="dialog-message"></p>
+        <div class="dialog-actions">
+          <button type="button" id="confirm-cancel-btn" class="btn btn-secondary">Mégse</button>
+          <button type="button" id="confirm-ok-btn" class="btn btn-danger">Törlés</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- iOS Install Guide Dialog -->
+    <div id="ios-modal" class="modal-backdrop modal-center" role="dialog" aria-modal="true" aria-labelledby="ios-title" hidden>
+      <div class="dialog-card">
+        <h2 id="ios-title" class="dialog-title">Telepítés iPhone / iPad készülékre</h2>
+        <ol class="ios-steps">
+          <li>Nyisd meg az oldalt <strong>Safari</strong> böngészőben.</li>
+          <li>Koppints a lenti <strong>Megosztás</strong> ikonra (négyzet felfelé mutató nyíllal).</li>
+          <li>Görgess le, és válaszd a <strong>Főképernyőhöz adás</strong> menüpontot.</li>
+        </ol>
+        <div class="dialog-actions">
+          <button type="button" id="ios-close-btn" class="btn btn-primary">Értem</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Image Lightbox -->
+    <div id="lightbox-modal" class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Kinagyított bélyegkép" hidden>
+      <button type="button" id="lightbox-close-btn" class="lightbox-close" aria-label="Nagyítás bezárása">×</button>
+      <img id="lightbox-img" class="lightbox-img" alt="Kinagyított bélyegkép" />
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
