@@ -376,48 +376,96 @@ export const ZIP_IMPORT_LIMITS = Object.freeze({
   UNZIP_CHUNK_BYTES: 8 * 1024
 });
 
+const ZIP_READ_WINDOW_BYTES = 256 * 1024;
+
 function formatLimitMiB(bytes) {
   return Math.max(1, Math.round(bytes / (1024 * 1024)));
 }
 
-function concatUint8Arrays(chunks, totalLength) {
-  if (totalLength === 0 || chunks.length === 0) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0];
-  const combined = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
+/**
+ * Az fflate@0.8.2 szinkron UnzipPassThrough és UnzipInflate osztályai önmagukban
+ * nem implementálnak `.terminate()` metódust, ezért az Unzip `file.terminate()` hívása
+ * hatástalan maradna. Ezek a csomagolók valódi megszakíthatóságot adnak:
+ * `terminate()` után elengedik a belső dekódert és minden további push/ondata hívást eldobnak.
+ */
+export function createTerminableZipDecoders(fflate) {
+  class TerminableUnzipPassThrough {
+    constructor() {
+      this._terminated = false;
+      this._inner = new fflate.UnzipPassThrough();
+      /** @type {((err: any, dat: Uint8Array | null, final: boolean) => void) | null} */
+      this.ondata = null;
+      this._inner.ondata = (err, chunk, final) => {
+        if (!this._terminated && typeof this.ondata === 'function') {
+          this.ondata(err, chunk, final);
+        }
+      };
+    }
+
+    push(chunk, final) {
+      if (this._terminated || !this._inner) return;
+      this._inner.push(chunk, final);
+    }
+
+    terminate() {
+      this._terminated = true;
+      this._inner = null;
+      this.ondata = null;
+    }
   }
-  return combined;
+  TerminableUnzipPassThrough.compression = 0;
+
+  class TerminableUnzipInflate {
+    constructor() {
+      this._terminated = false;
+      this._inner = new fflate.UnzipInflate();
+      /** @type {((err: any, dat: Uint8Array | null, final: boolean) => void) | null} */
+      this.ondata = null;
+      this._inner.ondata = (err, chunk, final) => {
+        if (!this._terminated && typeof this.ondata === 'function') {
+          this.ondata(err, chunk, final);
+        }
+      };
+    }
+
+    push(chunk, final) {
+      if (this._terminated || !this._inner) return;
+      this._inner.push(chunk, final);
+    }
+
+    terminate() {
+      this._terminated = true;
+      this._inner = null;
+      this.ondata = null;
+    }
+  }
+  TerminableUnzipInflate.compression = 8;
+
+  return { TerminableUnzipPassThrough, TerminableUnzipInflate };
 }
 
 /**
- * Streaming módon, valódi kibontott bájtszámlálással dolgozza fel a ZIP archívumot,
- * figyelmen kívül hagyva a manipulatív fejléc-méreteket, és korlát-túllépéskor azonnal megszakít.
+ * Streaming módon, valódi kibontott bájtszámlálással és felesleges köztes tömbmásolások nélkül
+ * dolgozza fel a ZIP archívumot; korlát-túllépéskor leállítja a dekódert és megszakítja az olvasást.
  * @param {File} zipFile
- * @param {{ hasExternalCsv: boolean }} options
+ * @param {{ hasExternalCsv: boolean, onStats?: (stats: any) => void }} options
  */
-async function extractZipSafely(zipFile, { hasExternalCsv }) {
-  if (typeof zipFile.size === 'number' && zipFile.size > ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES) {
-    throw new Error(
-      `A ZIP archívum túl nagy. A megengedett legnagyobb tömörített fájlméret ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES)} MB.`
-    );
-  }
-
-  const fflate = await loadFflate();
-  const buf = new Uint8Array(await zipFile.arrayBuffer());
-
-  if (buf.byteLength > ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES) {
-    throw new Error(
-      `A ZIP archívum túl nagy. A megengedett legnagyobb tömörített fájlméret ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES)} MB.`
-    );
-  }
+async function extractZipSafely(zipFile, { hasExternalCsv, onStats }) {
+  const stats = {
+    compressedTotalBytes: typeof zipFile.size === 'number' ? zipFile.size : null,
+    compressedBytesFed: 0,
+    entriesSeen: 0,
+    entriesCompleted: 0,
+    uncompressedBytesProcessed: 0,
+    uncompressedBytesObserved: 0,
+    decoderTerminations: 0,
+    aborted: false
+  };
 
   /** @type {Map<string, { frontBlob?: Blob, backBlob?: Blob }>} */
   const imageMap = new Map();
   let csvFromZip = '';
-  let entryCount = 0;
+  let csvFound = false;
   let totalUncompressedBytes = 0;
   /** @type {Error | null} */
   let abortError = null;
@@ -427,6 +475,7 @@ async function extractZipSafely(zipFile, { hasExternalCsv }) {
   const abortExtraction = (err) => {
     if (!abortError) {
       abortError = err instanceof Error ? err : new Error(String(err));
+      stats.aborted = true;
     }
     for (const term of activeTerminators) {
       try {
@@ -438,165 +487,248 @@ async function extractZipSafely(zipFile, { hasExternalCsv }) {
     activeTerminators.clear();
   };
 
-  const unzipper = new fflate.Unzip((file) => {
-    if (abortError) return;
-
-    entryCount += 1;
-    if (entryCount > ZIP_IMPORT_LIMITS.MAX_ENTRY_COUNT) {
-      abortExtraction(
-        new Error(
-          `A ZIP archívum túl sok bejegyzést tartalmaz (maximum ${ZIP_IMPORT_LIMITS.MAX_ENTRY_COUNT} engedélyezett).`
-        )
+  try {
+    if (typeof zipFile.size === 'number' && zipFile.size > ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES) {
+      throw new Error(
+        `A ZIP archívum túl nagy. A megengedett legnagyobb tömörített fájlméret ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES)} MB.`
       );
-      return;
     }
 
-    const rawPath = String(file.name || '');
-    if (!rawPath || rawPath.endsWith('/')) return;
+    const fflate = await loadFflate();
+    const { TerminableUnzipPassThrough, TerminableUnzipInflate } = createTerminableZipDecoders(fflate);
 
-    const baseName = rawPath.split('/').pop() || rawPath;
-    if (!baseName || baseName.startsWith('._')) return;
+    const unzipper = new fflate.Unzip((file) => {
+      if (abortError) return;
 
-    const isCsv = !hasExternalCsv && !csvFromZip && baseName.toLowerCase().endsWith('.csv');
-    const imgMatch = !isCsv ? /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|webp)$/i.exec(baseName) : null;
-    if (!isCsv && !imgMatch) return;
-
-    if (file.compression !== 0 && file.compression !== 8) {
-      abortExtraction(
-        new Error(`A ZIP egyik bejegyzése ("${baseName}") nem támogatott tömörítési módot használ.`)
-      );
-      return;
-    }
-
-    const entryLimit = imgMatch ? ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES : ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES;
-    let entryBytes = 0;
-    /** @type {Uint8Array[]} */
-    let entryChunks = [];
-
-    const terminateEntry = () => {
-      entryChunks = [];
-      try {
-        if (typeof file.terminate === 'function') file.terminate();
-      } catch {
-        // ignore
-      }
-    };
-    activeTerminators.add(terminateEntry);
-
-    file.ondata = (err, chunk, final) => {
-      if (abortError) {
-        entryChunks = [];
-        return;
-      }
-      if (err) {
-        entryChunks = [];
+      stats.entriesSeen += 1;
+      if (stats.entriesSeen > ZIP_IMPORT_LIMITS.MAX_ENTRY_COUNT) {
         abortExtraction(
-          new Error(`A ZIP archívum egyik fájlja ("${baseName}") sérült vagy hibásan tömörített.`)
+          new Error(
+            `A ZIP archívum túl sok bejegyzést tartalmaz (maximum ${ZIP_IMPORT_LIMITS.MAX_ENTRY_COUNT} engedélyezett).`
+          )
         );
         return;
       }
 
-      if (chunk && chunk.length > 0) {
-        const nextEntryBytes = entryBytes + chunk.length;
-        const nextTotalBytes = totalUncompressedBytes + chunk.length;
+      const rawPath = String(file.name || '');
+      if (!rawPath || rawPath.endsWith('/')) return;
 
-        if (nextEntryBytes > entryLimit) {
-          entryChunks = [];
-          abortExtraction(
-            new Error(
-              imgMatch
-                ? `A ZIP archívumban található kép ("${baseName}") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES)} MB korlátot.`
-                : `A ZIP archívumban található fájl ("${baseName}") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES)} MB korlátot.`
-            )
-          );
-          return;
-        }
+      const baseName = rawPath.split('/').pop() || rawPath;
+      if (!baseName || baseName.startsWith('._')) return;
 
-        if (nextTotalBytes > ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES) {
-          entryChunks = [];
-          abortExtraction(
-            new Error(
-              `A ZIP archívum kibontott adatai meghaladják a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES)} MB összméretet.`
-            )
-          );
-          return;
-        }
+      const isCsv = !hasExternalCsv && !csvFound && baseName.toLowerCase().endsWith('.csv');
+      const imgMatch = !isCsv ? /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|webp)$/i.exec(baseName) : null;
+      if (!isCsv && !imgMatch) return;
 
-        entryBytes = nextEntryBytes;
-        totalUncompressedBytes = nextTotalBytes;
-        entryChunks.push(chunk);
+      if (file.compression !== 0 && file.compression !== 8) {
+        abortExtraction(
+          new Error(`A ZIP egyik bejegyzése ("${baseName}") nem támogatott tömörítési módot használ.`)
+        );
+        return;
       }
 
-      if (final) {
-        activeTerminators.delete(terminateEntry);
-        const bytes = concatUint8Arrays(entryChunks, entryBytes);
-        entryChunks = [];
-        if (!bytes || bytes.length === 0) return;
+      if (isCsv) csvFound = true;
 
-        if (isCsv) {
-          csvFromZip = new TextDecoder('utf-8').decode(bytes);
+      const entryLimit = imgMatch ? ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES : ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES;
+      let entryBytes = 0;
+      /** @type {Uint8Array[]} */
+      let entryChunks = [];
+      /** @type {TextDecoder | null} */
+      const csvDecoder = isCsv ? new TextDecoder('utf-8') : null;
+      /** @type {string[]} */
+      let csvParts = [];
+
+      const terminateEntry = () => {
+        entryChunks.length = 0;
+        csvParts.length = 0;
+        file.ondata = () => {};
+        try {
+          if (typeof file.terminate === 'function') {
+            file.terminate();
+            stats.decoderTerminations += 1;
+          }
+        } catch {
+          // ignore
+        }
+      };
+      activeTerminators.add(terminateEntry);
+
+      file.ondata = (err, chunk, final) => {
+        if (abortError) {
+          entryChunks.length = 0;
+          csvParts.length = 0;
+          return;
+        }
+        if (err) {
+          entryChunks.length = 0;
+          csvParts.length = 0;
+          abortExtraction(
+            new Error(`A ZIP archívum egyik fájlja ("${baseName}") sérült vagy hibásan tömörített.`)
+          );
           return;
         }
 
-        if (imgMatch) {
-          const stampId = imgMatch[1].trim();
-          const isBack = Boolean(imgMatch[2]);
-          const ext = imgMatch[3].toLowerCase();
-          const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-          const blob = new Blob([bytes], { type: mime });
+        if (chunk && chunk.length > 0) {
+          stats.uncompressedBytesObserved += chunk.length;
+          const nextEntryBytes = entryBytes + chunk.length;
+          const nextTotalBytes = totalUncompressedBytes + chunk.length;
 
-          const current = imageMap.get(stampId) || {};
-          if (isBack) {
-            current.backBlob = blob;
-          } else {
-            current.frontBlob = blob;
+          if (nextEntryBytes > entryLimit) {
+            abortExtraction(
+              new Error(
+                imgMatch
+                  ? `A ZIP archívumban található kép ("${baseName}") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES)} MB korlátot.`
+                  : `A ZIP archívumban található fájl ("${baseName}") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES)} MB korlátot.`
+              )
+            );
+            return;
           }
-          imageMap.set(stampId, current);
+
+          if (nextTotalBytes > ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+            abortExtraction(
+              new Error(
+                `A ZIP archívum kibontott adatai meghaladják a megengedett ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES)} MB összméretet.`
+              )
+            );
+            return;
+          }
+
+          entryBytes = nextEntryBytes;
+          totalUncompressedBytes = nextTotalBytes;
+          stats.uncompressedBytesProcessed = totalUncompressedBytes;
+
+          if (csvDecoder) {
+            // Streaming UTF-8 dekódolás: elkerüli a nyers bájtpuffer megtartását és az összefűző másolást
+            csvParts.push(csvDecoder.decode(chunk, { stream: true }));
+          } else {
+            // Képeknél a szeleteket közvetlenül a Blob konstruktor kapja meg, így elmarad a köztes Uint8Array összefűzés
+            entryChunks.push(chunk);
+          }
         }
+
+        if (final) {
+          activeTerminators.delete(terminateEntry);
+          stats.entriesCompleted += 1;
+
+          if (entryBytes === 0) {
+            entryChunks.length = 0;
+            csvParts.length = 0;
+            return;
+          }
+
+          if (csvDecoder) {
+            const tail = csvDecoder.decode();
+            if (tail) csvParts.push(tail);
+            csvFromZip = csvParts.join('');
+            csvParts.length = 0;
+            return;
+          }
+
+          if (imgMatch) {
+            const stampId = imgMatch[1].trim();
+            const isBack = Boolean(imgMatch[2]);
+            const ext = imgMatch[3].toLowerCase();
+            const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+            const blob = new Blob(/** @type {BlobPart[]} */ (entryChunks), { type: mime });
+            entryChunks.length = 0;
+
+            const current = imageMap.get(stampId) || {};
+            if (isBack) {
+              current.backBlob = blob;
+            } else {
+              current.frontBlob = blob;
+            }
+            imageMap.set(stampId, current);
+          }
+        }
+      };
+
+      file.start();
+    });
+
+    unzipper.register(TerminableUnzipPassThrough);
+    unzipper.register(TerminableUnzipInflate);
+
+    const pushWindowToUnzipper = (windowBytes, isLastWindow) => {
+      const chunkSize = ZIP_IMPORT_LIMITS.UNZIP_CHUNK_BYTES;
+      if (windowBytes.length === 0) {
+        if (isLastWindow) {
+          unzipper.push(windowBytes, true);
+        }
+        return;
+      }
+      for (let offset = 0; offset < windowBytes.length; offset += chunkSize) {
+        if (abortError) break;
+        const end = Math.min(offset + chunkSize, windowBytes.length);
+        const slice = windowBytes.subarray(offset, end);
+        stats.compressedBytesFed += slice.length;
+        unzipper.push(slice, isLastWindow && end >= windowBytes.length);
       }
     };
 
-    file.start();
-  });
-
-  unzipper.register(fflate.UnzipPassThrough);
-  unzipper.register(fflate.UnzipInflate);
-
-  try {
-    const chunkSize = ZIP_IMPORT_LIMITS.UNZIP_CHUNK_BYTES;
-    if (buf.length === 0) {
-      unzipper.push(buf, true);
-    } else {
-      for (let offset = 0; offset < buf.length; offset += chunkSize) {
-        if (abortError) break;
-        const end = Math.min(offset + chunkSize, buf.length);
-        unzipper.push(buf.subarray(offset, end), end >= buf.length);
+    try {
+      if (typeof zipFile.slice === 'function' && typeof zipFile.size === 'number') {
+        const fileSize = zipFile.size;
+        stats.compressedTotalBytes = fileSize;
+        if (fileSize === 0) {
+          unzipper.push(new Uint8Array(0), true);
+        } else {
+          let readOffset = 0;
+          while (readOffset < fileSize && !abortError) {
+            const windowEnd = Math.min(readOffset + ZIP_READ_WINDOW_BYTES, fileSize);
+            const sliceBuf = new Uint8Array(await zipFile.slice(readOffset, windowEnd).arrayBuffer());
+            if (readOffset + sliceBuf.byteLength > ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES) {
+              abortExtraction(
+                new Error(
+                  `A ZIP archívum túl nagy. A megengedett legnagyobb tömörített fájlméret ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES)} MB.`
+                )
+              );
+              break;
+            }
+            pushWindowToUnzipper(sliceBuf, windowEnd >= fileSize);
+            readOffset = windowEnd;
+          }
+        }
+      } else {
+        const buf = new Uint8Array(await zipFile.arrayBuffer());
+        stats.compressedTotalBytes = buf.byteLength;
+        if (buf.byteLength > ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES) {
+          throw new Error(
+            `A ZIP archívum túl nagy. A megengedett legnagyobb tömörített fájlméret ${formatLimitMiB(ZIP_IMPORT_LIMITS.MAX_COMPRESSED_BYTES)} MB.`
+          );
+        }
+        pushWindowToUnzipper(buf, true);
+      }
+    } catch (err) {
+      if (!abortError) {
+        abortExtraction(
+          new Error(
+            'A ZIP archívum sérült vagy hibás formátumú.' + (err && err.message ? ` (${err.message})` : '')
+          )
+        );
       }
     }
-  } catch (err) {
-    if (!abortError) {
-      abortExtraction(
-        new Error(
-          'A ZIP archívum sérült vagy hibás formátumú.' + (err && err.message ? ` (${err.message})` : '')
-        )
-      );
+
+    if (abortError) {
+      imageMap.clear();
+      csvFromZip = '';
+      throw abortError;
+    }
+
+    return { imageMap, csvFromZip };
+  } finally {
+    if (typeof onStats === 'function') {
+      onStats({ ...stats });
     }
   }
-
-  if (abortError) {
-    imageMap.clear();
-    csvFromZip = '';
-    throw abortError;
-  }
-
-  return { imageMap, csvFromZip };
 }
 
 /**
  * Imports CSV and/or ZIP files back into IndexedDB in a single atomic transaction.
  * @param {{ csvFile?: File|null, zipFile?: File|null, replaceAll?: boolean }} params
+ * @param {{ onStats?: (stats: any) => void }} [internalHooks]
  */
-export async function importCollection({ csvFile = null, zipFile = null, replaceAll = false }) {
+export async function importCollection({ csvFile = null, zipFile = null, replaceAll = false }, internalHooks = undefined) {
   if (!csvFile && !zipFile) {
     throw new Error('Válassz legalább egy CSV vagy egy képeket tartalmazó ZIP fájlt.');
   }
@@ -610,7 +742,10 @@ export async function importCollection({ csvFile = null, zipFile = null, replace
   let imageMap = new Map();
 
   if (zipFile) {
-    const extracted = await extractZipSafely(zipFile, { hasExternalCsv: Boolean(csvText) });
+    const extracted = await extractZipSafely(zipFile, {
+      hasExternalCsv: Boolean(csvText),
+      onStats: internalHooks && typeof internalHooks.onStats === 'function' ? internalHooks.onStats : undefined
+    });
     imageMap = extracted.imageMap;
     if (!csvText && extracted.csvFromZip) {
       csvText = extracted.csvFromZip;

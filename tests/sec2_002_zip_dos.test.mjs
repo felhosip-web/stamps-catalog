@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomFillSync } from 'node:crypto';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -338,6 +339,39 @@ const wrapZipBytes = (zipBytes, name = 'test.zip', declaredFileSize = zipBytes.b
   }
 });
 
+const wrapZipSliceFile = (zipBytes, name = 'slice.zip', declaredFileSize = zipBytes.byteLength) => {
+  const tracker = {
+    sliceCount: 0,
+    bytesRead: 0,
+    maxByteOffsetRead: 0,
+    fullArrayBufferCalled: false
+  };
+  const file = {
+    name,
+    size: declaredFileSize,
+    slice(start = 0, end = zipBytes.byteLength) {
+      const clampedStart = Math.max(0, Math.min(zipBytes.byteLength, start));
+      const clampedEnd = Math.max(clampedStart, Math.min(zipBytes.byteLength, end));
+      tracker.sliceCount += 1;
+      tracker.bytesRead += clampedEnd - clampedStart;
+      if (clampedEnd > tracker.maxByteOffsetRead) tracker.maxByteOffsetRead = clampedEnd;
+      return {
+        async arrayBuffer() {
+          return zipBytes.buffer.slice(
+            zipBytes.byteOffset + clampedStart,
+            zipBytes.byteOffset + clampedEnd
+          );
+        }
+      };
+    },
+    async arrayBuffer() {
+      tracker.fullArrayBufferCalled = true;
+      return zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength);
+    }
+  };
+  return { file, tracker };
+};
+
 const makeZipFile = (entries, { level = 0, name = 'test.zip' } = {}) => {
   /** @type {Record<string, Uint8Array>} */
   const files = {};
@@ -493,23 +527,51 @@ test('SEC2-002-05: Archive exceeding MAX_ENTRY_COUNT via directory entries is re
 });
 
 // 6. Archive exceeding MAX_TOTAL_UNCOMPRESSED_BYTES across multiple under-limit images is rejected
-test('SEC2-002-06: Archive whose cumulative uncompressed size exceeds MAX_TOTAL_UNCOMPRESSED_BYTES is rejected mid-stream', async () => {
+test('SEC2-002-06: Archive whose cumulative uncompressed size exceeds MAX_TOTAL_UNCOMPRESSED_BYTES is rejected mid-stream with exact early stop', async () => {
   await clearDbState();
   // Each image is 9.5 MiB (< 10 MiB image limit), 17 images = 161.5 MiB (> 150 MiB total limit)
-  const chunk95 = new Uint8Array(Math.floor(9.5 * 1024 * 1024));
+  const entrySize = Math.floor(9.5 * 1024 * 1024);
+  const chunk95 = new Uint8Array(entrySize);
   /** @type {Record<string, Uint8Array>} */
   const entries = {};
   for (let i = 1; i <= 17; i++) {
     entries[`B${String(i).padStart(4, '0')}.jpg`] = chunk95;
   }
-  const zip = makeZipFile(entries, { level: 9 });
-  assert.ok(zip.size < 2 * 1024 * 1024); // Compressed size is tiny (~250 KB), well under 100 MiB
+  const zipped = fflate.zipSync(entries, { level: 9 });
+  assert.ok(zipped.byteLength < 2 * 1024 * 1024);
+
+  const { file, tracker } = wrapZipSliceFile(zipped, 'multi-161m.zip');
+  let stats = null;
 
   await assert.rejects(
-    () => exportMod.importCollection({ zipFile: zip }),
+    () =>
+      exportMod.importCollection(
+        { zipFile: file },
+        {
+          onStats: (s) => {
+            stats = s;
+          }
+        }
+      ),
     /összméretet/i
   );
+
+  assert.ok(stats);
+  assert.equal(stats.aborted, true);
+  // 15 * 9.5 MiB = 142.5 MiB fits under 150 MiB; entry #16 crosses 150 MiB mid-stream; #17 is never reached.
+  assert.equal(stats.entriesCompleted, 15);
+  assert.equal(stats.entriesSeen, 16);
+  assert.equal(stats.decoderTerminations, 1);
+  assert.ok(stats.uncompressedBytesProcessed <= exportMod.ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES);
+  assert.ok(stats.uncompressedBytesObserved <= exportMod.ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES + 2 * 1024 * 1024);
+  assert.ok(stats.compressedBytesFed < stats.compressedTotalBytes);
+  assert.equal(tracker.fullArrayBufferCalled, false);
   assert.equal((await dbMod.getAllImages()).length, 0);
+  console.log(
+    `  [SEC2-002-06 measured] entriesSeen=${stats.entriesSeen}/17, entriesCompleted=${stats.entriesCompleted}, ` +
+      `processed=${stats.uncompressedBytesProcessed}, observed=${stats.uncompressedBytesObserved}, ` +
+      `compressedFed=${stats.compressedBytesFed}/${stats.compressedTotalBytes}, terminations=${stats.decoderTerminations}`
+  );
 });
 
 // 7. Single non-image entry exceeding MAX_ENTRY_BYTES (20 MiB) is rejected
@@ -562,47 +624,56 @@ test('SEC2-002-08: Rejects under-declared bomb sizes and handles over-declared t
   assert.equal(await readBlobText(await dbMod.getThumbnailBlob('u-spoof', 'B0001')), 'TINY-VALID-IMAGE');
 });
 
-// 9. Small compressed DEFLATE ZIP bomb aborts mid-stream without unpacking the entire bomb
-test('SEC2-002-09: High-ratio DEFLATE bomb aborts early on first breaching chunks before unpacking full archive', async () => {
+// 9. Small compressed DEFLATE ZIP bomb aborts mid-stream without unpacking or reading the entire bomb
+test('SEC2-002-09: High-ratio 120 MiB DEFLATE bomb aborts early (~10 MiB) without reading trailing ZIP windows', async () => {
   await clearDbState();
-  // Create a 120 MiB single-entry bomb (compressed down to ~120 KiB)
+  // Entry #1: 120 MiB compressible bomb; Entry #2: 400 KiB deterministic incompressible payload
+  // so total compressed ZIP exceeds 256 KiB read window and proves trailing slice() reads never occur.
   const bombBytes = new Uint8Array(120 * 1024 * 1024);
-  const compressedBomb = fflate.zipSync({ 'B0001.jpg': bombBytes }, { level: 9 });
-  assert.ok(compressedBomb.byteLength < 512 * 1024);
-
-  // Spy on subarray reads by passing a Proxy-wrapped Uint8Array / custom zipFile returning a tracked buffer
-  let maxOffsetRead = 0;
-  const origSubarray = compressedBomb.subarray.bind(compressedBomb);
-  const trackedZipFile = {
-    name: 'bomb.zip',
-    size: compressedBomb.byteLength,
-    async arrayBuffer() {
-      // Track slice offsets via Proxy on Uint8Array? Note new Uint8Array(buf) clones raw ArrayBuffer,
-      // so verify timing & strict mid-stream termination error + empty DB.
-      return compressedBomb.buffer.slice(compressedBomb.byteOffset, compressedBomb.byteOffset + compressedBomb.byteLength);
-    }
-  };
-  void origSubarray;
-  void maxOffsetRead;
-
-  // Also test with a 2nd huge image after the bomb to ensure bomb stops at entry #1 (~10 MiB)
-  const compressedDoubleBomb = fflate.zipSync(
+  const trailingTail = new Uint8Array(400 * 1024);
+  randomFillSync(trailingTail);
+  const compressedBomb = fflate.zipSync(
     {
-      'B0001.jpg': new Uint8Array(40 * 1024 * 1024),
-      'B0002.jpg': new Uint8Array(40 * 1024 * 1024)
+      'B0001.jpg': bombBytes,
+      'B0002.jpg': trailingTail
     },
     { level: 9 }
   );
+  assert.ok(compressedBomb.byteLength > 350 * 1024);
+  assert.ok(compressedBomb.byteLength < 1024 * 1024);
+
+  const { file, tracker } = wrapZipSliceFile(compressedBomb, 'bomb-120m.zip');
+  let stats = null;
 
   await assert.rejects(
-    () => exportMod.importCollection({ zipFile: trackedZipFile }),
+    () =>
+      exportMod.importCollection(
+        { zipFile: file },
+        {
+          onStats: (s) => {
+            stats = s;
+          }
+        }
+      ),
     /10 MB korlátot/i
   );
-  await assert.rejects(
-    () => exportMod.importCollection({ zipFile: wrapZipBytes(compressedDoubleBomb, 'double-bomb.zip') }),
-    /10 MB korlátot/i
-  );
+
+  assert.ok(stats);
+  assert.equal(stats.aborted, true);
+  assert.equal(stats.entriesSeen, 1); // B0002.jpg was never even discovered
+  assert.equal(stats.entriesCompleted, 0);
+  assert.equal(stats.decoderTerminations, 1);
+  assert.ok(stats.uncompressedBytesProcessed <= exportMod.ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES);
+  assert.ok(stats.uncompressedBytesObserved < 20 * 1024 * 1024); // Way below 120 MiB!
+  assert.ok(stats.compressedBytesFed < stats.compressedTotalBytes);
+  assert.equal(tracker.fullArrayBufferCalled, false);
+  assert.ok(tracker.maxByteOffsetRead < compressedBomb.byteLength); // Trailing slice() window never read
   assert.equal((await dbMod.getAllImages()).length, 0);
+  console.log(
+    `  [SEC2-002-09 measured] entriesSeen=${stats.entriesSeen}/2, processed=${stats.uncompressedBytesProcessed}, ` +
+      `observed=${stats.uncompressedBytesObserved}, compressedFed=${stats.compressedBytesFed}/${stats.compressedTotalBytes}, ` +
+      `maxSliceRead=${tracker.maxByteOffsetRead}/${compressedBomb.byteLength}, terminations=${stats.decoderTerminations}`
+  );
 });
 
 // 10. Failed ZIP import (even with external CSV and replaceAll: true) leaves IndexedDB completely untouched
@@ -682,6 +753,134 @@ test('SEC2-002-12: Preserves P0-1 UUID-preserving merge and SEC2-001 ID rejectio
     /Érvénytelen bélyegazonosító/
   );
   assert.equal(await readBlobText((await dbMod.getImagesForStamp('u-local-stable', 'B0001')).front?.blob), 'NEW-F');
+});
+
+// 13. Direct proof that fflate@0.8.2 stock decoders lack .terminate() while Terminable wrappers actually halt output
+test('SEC2-002-13: Verifies fflate@0.8.2 stock decoder behavior vs Terminable decoder file.terminate() stopping subsequent pushes', async () => {
+  // Verify the documented gap in fflate@0.8.2 sync decoders
+  assert.equal(typeof fflate.UnzipPassThrough.prototype.terminate, 'undefined');
+  assert.equal(typeof fflate.UnzipInflate.prototype.terminate, 'undefined');
+
+  const { TerminableUnzipPassThrough, TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(fflate);
+  assert.equal(typeof TerminableUnzipPassThrough.prototype.terminate, 'function');
+  assert.equal(typeof TerminableUnzipInflate.prototype.terminate, 'function');
+
+  // Build an archive with an incompressible 512 KiB deflated entry and push it in 4 KiB slices
+  const payload = new Uint8Array(512 * 1024);
+  randomFillSync(payload);
+  const zippedDeflate = fflate.zipSync({ 'big.bin': payload }, { level: 6 });
+  assert.ok(zippedDeflate.byteLength > 400 * 1024);
+
+  let emittedChunksBeforeTerm = 0;
+  let emittedBytesBeforeTerm = 0;
+  let emittedAfterTerm = 0;
+  let terminated = false;
+
+  const unzip = new fflate.Unzip((file) => {
+    file.ondata = (err, chunk) => {
+      assert.ifError(err);
+      if (terminated) {
+        emittedAfterTerm += 1;
+        return;
+      }
+      if (chunk && chunk.length > 0) {
+        emittedChunksBeforeTerm += 1;
+        emittedBytesBeforeTerm += chunk.length;
+        if (emittedBytesBeforeTerm >= 65536) {
+          terminated = true;
+          file.terminate();
+        }
+      }
+    };
+    file.start();
+  });
+  unzip.register(TerminableUnzipPassThrough);
+  unzip.register(TerminableUnzipInflate);
+
+  for (let off = 0; off < zippedDeflate.length; off += 4096) {
+    unzip.push(zippedDeflate.subarray(off, Math.min(off + 4096, zippedDeflate.length)), off + 4096 >= zippedDeflate.length);
+  }
+
+  assert.equal(terminated, true);
+  assert.ok(emittedChunksBeforeTerm >= 2);
+  assert.ok(emittedBytesBeforeTerm >= 65536);
+  assert.ok(emittedBytesBeforeTerm < 128 * 1024);
+  assert.equal(emittedAfterTerm, 0);
+  console.log(
+    `  [SEC2-002-13 measured] terminatedAt=${emittedBytesBeforeTerm}/${payload.length} bytes ` +
+      `(${emittedChunksBeforeTerm} chunks), emittedAfterTerm=${emittedAfterTerm}`
+  );
+
+  // Also test TerminableUnzipPassThrough directly when pushed extra data after terminate()
+  const pt = new TerminableUnzipPassThrough();
+  let ptCalls = 0;
+  pt.ondata = () => {
+    ptCalls += 1;
+  };
+  pt.push(new Uint8Array([1, 2, 3]), false);
+  assert.equal(ptCalls, 1);
+  pt.terminate();
+  pt.push(new Uint8Array([4, 5, 6]), true);
+  assert.equal(ptCalls, 1);
+});
+
+// 14. Multi-chunk memory optimization regression (stored + deflated >256 KiB images via Blob(chunks) + streaming UTF-8 Hungarian CSV)
+test('SEC2-002-14: Preserves byte-exact multi-chunk stored/deflated images and multi-byte Hungarian UTF-8 CSV across 8 KiB / 256 KiB boundaries', async () => {
+  await clearDbState();
+
+  const imgStored = new Uint8Array(320 * 1024);
+  for (let i = 0; i < imgStored.length; i++) imgStored[i] = (i * 29 + 3) & 0xff;
+
+  const imgDeflated = new Uint8Array(320 * 1024);
+  for (let i = 0; i < imgDeflated.length; i++) imgDeflated[i] = (i * 7 + (i >> 5)) & 0xff;
+
+  // Construct CSV > 40 KiB with multi-byte Hungarian glyphs positioned right across 8 KiB boundaries
+  const padChunk = 'őűÁÉŐŰ'.repeat(1365); // ~16,380 UTF-8 bytes
+  const csv =
+    'id;uuid;megnevezes;megjegyzes\r\n' +
+    `B0001;u-utf8-1;Árvíztűrő tükörfúrógép;${padChunk}—VÉGE\r\n` +
+    'B0002;u-utf8-2;Második ŰÁÉÓÖŐÚÜÍ bélyeg;rövid\r\n';
+
+  // Pack mixed compression (0 for B0001.jpg, 6 for B0001_h.png and data.csv)
+  const zip = fflate.zipSync({
+    'data.csv': [new TextEncoder().encode(csv), { level: 6 }],
+    'B0001.jpg': [imgStored, { level: 0 }],
+    'B0001_h.png': [imgDeflated, { level: 6 }]
+  });
+  assert.ok(zip.byteLength > 260 * 1024); // Forces multiple 256 KiB file.slice() read windows
+
+  const { file, tracker } = wrapZipSliceFile(zip, 'multichunk.zip');
+  let stats = null;
+
+  const res = await exportMod.importCollection(
+    { zipFile: file },
+    {
+      onStats: (s) => {
+        stats = s;
+      }
+    }
+  );
+
+  assert.equal(res.importedCount, 2);
+  assert.equal(res.imageCount, 2);
+  assert.equal(tracker.fullArrayBufferCalled, false);
+  assert.ok(tracker.sliceCount >= 2);
+  assert.ok(stats && stats.entriesCompleted === 3 && stats.decoderTerminations === 0);
+
+  const stamps = await dbMod.getAllStamps();
+  const s1 = stamps.find((s) => s.id === 'B0001');
+  const s2 = stamps.find((s) => s.id === 'B0002');
+  assert.equal(s1?.megnevezes, 'Árvíztűrő tükörfúrógép');
+  assert.equal(s1?.megjegyzes, `${padChunk}—VÉGE`);
+  assert.equal(s2?.megnevezes, 'Második ŰÁÉÓÖŐÚÜÍ bélyeg');
+
+  const pair = await dbMod.getImagesForStamp('u-utf8-1', 'B0001');
+  const frontActual = new Uint8Array(await pair.front.blob.arrayBuffer());
+  const backActual = new Uint8Array(await pair.back.blob.arrayBuffer());
+  assert.equal(pair.front.blob.type, 'image/jpeg');
+  assert.equal(pair.back.blob.type, 'image/png');
+  assert.deepEqual(frontActual, imgStored);
+  assert.deepEqual(backActual, imgDeflated);
 });
 
 let passed = 0;
