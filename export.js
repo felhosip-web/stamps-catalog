@@ -46,13 +46,26 @@ const CSV_HEADERS = [
   'módosítva'
 ];
 
-function escapeCsvCell(value) {
+const FORMULA_TRIGGER_PATTERN = /^[\s\u0000-\u001F\u007F-\u009F\u200B-\u200D\u2060\uFEFF]*[=+\-@\t\r]/;
+
+export function escapeCsvCell(value) {
   if (value === null || value === undefined) return '';
   const str = String(value);
-  if (str.includes(';') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-    return `"${str.replace(/"/g, '""')}"`;
+  const isFormulaRisk = FORMULA_TRIGGER_PATTERN.test(str);
+  const neutralized = isFormulaRisk ? `'${str}` : str;
+
+  if (
+    isFormulaRisk ||
+    neutralized.includes(';') ||
+    neutralized.includes(',') ||
+    neutralized.includes('"') ||
+    neutralized.includes('\n') ||
+    neutralized.includes('\r') ||
+    neutralized.includes('\t')
+  ) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
   }
-  return str;
+  return neutralized;
 }
 
 export function buildCsvContent(stamps) {
