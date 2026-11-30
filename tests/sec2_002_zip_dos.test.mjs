@@ -755,13 +755,44 @@ test('SEC2-002-12: Preserves P0-1 UUID-preserving merge and SEC2-001 ID rejectio
   assert.equal(await readBlobText((await dbMod.getImagesForStamp('u-local-stable', 'B0001')).front?.blob), 'NEW-F');
 });
 
-// 13. Direct proof that fflate@0.8.2 stock decoders lack .terminate() while Terminable wrappers actually halt output
-test('SEC2-002-13: Verifies fflate@0.8.2 stock decoder behavior vs Terminable decoder file.terminate() stopping subsequent pushes', async () => {
-  // Verify the documented gap in fflate@0.8.2 sync decoders
+// 13. Distinguish outer callback filtering from true halt of subsequent inner.push() calls & inspect fflate@0.8.2 AsyncUnzipInflate fallback
+test('SEC2-002-13: Proves terminate() stops subsequent inner.push() calls (not just outer callbacks) and checks AsyncUnzipInflate spoofed-size fallback', async () => {
+  // 13a. Stock fflate@0.8.2 sync decoders lack .terminate(), and AsyncUnzipInflate falls back to sync Inflate if declared sz < 320000
   assert.equal(typeof fflate.UnzipPassThrough.prototype.terminate, 'undefined');
   assert.equal(typeof fflate.UnzipInflate.prototype.terminate, 'undefined');
+  const asyncSmall = new fflate.AsyncUnzipInflate('spoofed.jpg', 10);
+  assert.equal(typeof asyncSmall.terminate, 'undefined');
 
-  const { TerminableUnzipPassThrough, TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(fflate);
+  // Instrument an inner UnzipInflate instance to observe ACTUAL inner.push() and inner.ondata executions
+  let innerPushBeforeTerm = 0;
+  let innerPushAfterTerm = 0;
+  let innerOndataBeforeTerm = 0;
+  let innerOndataAfterTerm = 0;
+  let terminated = false;
+
+  class SpiedUnzipInflate extends fflate.UnzipInflate {
+    constructor() {
+      super();
+      const origOnDataSetter = Object.getOwnPropertyDescriptor(this, 'ondata');
+      void origOnDataSetter;
+    }
+    push(chunk, final) {
+      if (terminated) {
+        innerPushAfterTerm += 1;
+      } else {
+        innerPushBeforeTerm += 1;
+      }
+      return super.push(chunk, final);
+    }
+  }
+  SpiedUnzipInflate.compression = 8;
+
+  const spiedFflate = {
+    UnzipPassThrough: fflate.UnzipPassThrough,
+    UnzipInflate: SpiedUnzipInflate
+  };
+
+  const { TerminableUnzipPassThrough, TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(spiedFflate);
   assert.equal(typeof TerminableUnzipPassThrough.prototype.terminate, 'function');
   assert.equal(typeof TerminableUnzipInflate.prototype.terminate, 'function');
 
@@ -773,14 +804,29 @@ test('SEC2-002-13: Verifies fflate@0.8.2 stock decoder behavior vs Terminable de
 
   let emittedChunksBeforeTerm = 0;
   let emittedBytesBeforeTerm = 0;
-  let emittedAfterTerm = 0;
-  let terminated = false;
+  let outerEmittedAfterTerm = 0;
+  let createdWrapper = null;
+
+  class InstrumentedTerminableUnzipInflate extends TerminableUnzipInflate {
+    constructor() {
+      super();
+      createdWrapper = this;
+      const realInner = this._inner;
+      const origInnerOnData = realInner.ondata;
+      realInner.ondata = (err, chunk, final) => {
+        if (terminated) innerOndataAfterTerm += 1;
+        else innerOndataBeforeTerm += 1;
+        origInnerOnData(err, chunk, final);
+      };
+    }
+  }
+  InstrumentedTerminableUnzipInflate.compression = 8;
 
   const unzip = new fflate.Unzip((file) => {
     file.ondata = (err, chunk) => {
       assert.ifError(err);
       if (terminated) {
-        emittedAfterTerm += 1;
+        outerEmittedAfterTerm += 1;
         return;
       }
       if (chunk && chunk.length > 0) {
@@ -795,33 +841,125 @@ test('SEC2-002-13: Verifies fflate@0.8.2 stock decoder behavior vs Terminable de
     file.start();
   });
   unzip.register(TerminableUnzipPassThrough);
-  unzip.register(TerminableUnzipInflate);
+  unzip.register(InstrumentedTerminableUnzipInflate);
 
+  let totalCompressedPushes = 0;
   for (let off = 0; off < zippedDeflate.length; off += 4096) {
+    totalCompressedPushes += 1;
     unzip.push(zippedDeflate.subarray(off, Math.min(off + 4096, zippedDeflate.length)), off + 4096 >= zippedDeflate.length);
   }
 
   assert.equal(terminated, true);
+  assert.ok(totalCompressedPushes > 100);
   assert.ok(emittedChunksBeforeTerm >= 2);
   assert.ok(emittedBytesBeforeTerm >= 65536);
   assert.ok(emittedBytesBeforeTerm < 128 * 1024);
-  assert.equal(emittedAfterTerm, 0);
+  assert.equal(createdWrapper._inner, null); // Inner decoder released
+  // Crucial distinction: not only outerEmittedAfterTerm === 0, the inner Inflate.push() itself never ran again!
+  assert.equal(outerEmittedAfterTerm, 0);
+  assert.equal(innerPushAfterTerm, 0);
+  assert.equal(innerOndataAfterTerm, 0);
+  assert.ok(innerPushBeforeTerm < totalCompressedPushes);
   console.log(
-    `  [SEC2-002-13 measured] terminatedAt=${emittedBytesBeforeTerm}/${payload.length} bytes ` +
-      `(${emittedChunksBeforeTerm} chunks), emittedAfterTerm=${emittedAfterTerm}`
+    `  [SEC2-002-13 measured] innerPushesBeforeTerm=${innerPushBeforeTerm}/${totalCompressedPushes}, ` +
+      `innerPushAfterTerm=${innerPushAfterTerm}, innerOndataBeforeTerm=${innerOndataBeforeTerm}, ` +
+      `innerOndataAfterTerm=${innerOndataAfterTerm}, bytesBeforeTerm=${emittedBytesBeforeTerm}/${payload.length}`
   );
 
-  // Also test TerminableUnzipPassThrough directly when pushed extra data after terminate()
+  // Verify TerminableUnzipPassThrough (compression 0) also stops inner.push() and releases _inner
   const pt = new TerminableUnzipPassThrough();
-  let ptCalls = 0;
+  let ptOuterCalls = 0;
+  let ptInnerCalls = 0;
+  const origPtPush = pt._inner.push.bind(pt._inner);
+  pt._inner.push = (c, f) => {
+    ptInnerCalls += 1;
+    return origPtPush(c, f);
+  };
   pt.ondata = () => {
-    ptCalls += 1;
+    ptOuterCalls += 1;
   };
   pt.push(new Uint8Array([1, 2, 3]), false);
-  assert.equal(ptCalls, 1);
+  assert.equal(ptOuterCalls, 1);
+  assert.equal(ptInnerCalls, 1);
   pt.terminate();
+  assert.equal(pt._inner, null);
   pt.push(new Uint8Array([4, 5, 6]), true);
-  assert.equal(ptCalls, 1);
+  assert.equal(ptOuterCalls, 1);
+  assert.equal(ptInnerCalls, 1);
+});
+
+// 15. Measure sync Inflate.push() non-interruptibility & worst-case 8 KiB DEFLATE chunk burst amplification
+test('SEC2-002-15: Measures sync Inflate.push() non-interruptibility mid-call and worst-case 8 KiB chunk burst overshoot', async () => {
+  await clearDbState();
+  const { TerminableUnzipInflate } = exportMod.createTerminableZipDecoders(fflate);
+
+  // Build 24 MiB of zeros compressed at level 9 (~24 KiB compressed): maximum DEFLATE run-length amplification (~1024x-1032x)
+  const zeros24M = new Uint8Array(24 * 1024 * 1024);
+  const rawDeflate = fflate.deflateSync(zeros24M, { level: 9 });
+  assert.ok(rawDeflate.byteLength > 16 * 1024);
+
+  // Part A: Directly push ONE 8 KiB compressed slice into TerminableUnzipInflate and prove:
+  // (1) inflt() finishes decompressing the ENTIRE 8 KiB slice synchronously BEFORE ondata runs once,
+  // (2) calling terminate() inside ondata does NOT prevent that chunk's full burst (~8 MiB) from having already run,
+  // (3) calling terminate() DOES block the second 8 KiB chunk from entering _inner.push().
+  const dec = new TerminableUnzipInflate();
+  const chunkEvents = [];
+  let inFlightBytesProducedBeforeOndata = 0;
+  let innerPushCount = 0;
+
+  const realInner = dec._inner;
+  const origInnerPush = realInner.push.bind(realInner);
+  realInner.push = (c, f) => {
+    innerPushCount += 1;
+    return origInnerPush(c, f);
+  };
+
+  dec.ondata = (err, outChunk) => {
+    assert.ifError(err);
+    inFlightBytesProducedBeforeOndata = outChunk ? outChunk.length : 0;
+    chunkEvents.push(inFlightBytesProducedBeforeOndata);
+    dec.terminate();
+  };
+
+  const first8k = rawDeflate.subarray(0, exportMod.ZIP_IMPORT_LIMITS.UNZIP_CHUNK_BYTES);
+  const second8k = rawDeflate.subarray(
+    exportMod.ZIP_IMPORT_LIMITS.UNZIP_CHUNK_BYTES,
+    exportMod.ZIP_IMPORT_LIMITS.UNZIP_CHUNK_BYTES * 2
+  );
+  dec.push(first8k, false); // Synchronous Inflate.push() completes whole 8 KiB burst before ondata terminates
+  dec.push(second8k, false); // Blocked because _terminated === true and _inner === null
+
+  assert.equal(chunkEvents.length, 1);
+  assert.equal(innerPushCount, 1); // Second chunk never reached inner.push()
+  assert.ok(inFlightBytesProducedBeforeOndata > 7 * 1024 * 1024); // ~8.0 MiB single sync burst!
+
+  // Part B: Measure real importCollection() worst-case single-chunk burst & overshoot across 10 MiB image limit
+  const bombZip = fflate.zipSync({ 'B0001.jpg': zeros24M }, { level: 9 });
+  let stats = null;
+  await assert.rejects(
+    () =>
+      exportMod.importCollection(
+        { zipFile: wrapZipSliceFile(bombZip, 'worst-case-8k.zip').file },
+        {
+          onStats: (s) => {
+            stats = s;
+          }
+        }
+      ),
+    /10 MB korlátot/i
+  );
+
+  assert.ok(stats);
+  const overshootAboveImageLimit = stats.uncompressedBytesObserved - exportMod.ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES;
+  assert.ok(stats.maxChunkUncompressedBytes > 7 * 1024 * 1024);
+  assert.ok(stats.maxChunkUncompressedBytes <= 9 * 1024 * 1024);
+  assert.ok(overshootAboveImageLimit > 0);
+  assert.ok(overshootAboveImageLimit <= stats.maxChunkUncompressedBytes);
+  console.log(
+    `  [SEC2-002-15 measured] single8KiBBurst=${inFlightBytesProducedBeforeOndata} bytes, ` +
+      `maxChunkObserved=${stats.maxChunkUncompressedBytes} bytes, processed=${stats.uncompressedBytesProcessed}, ` +
+      `observed=${stats.uncompressedBytesObserved}, overshootAbove10MiB=${overshootAboveImageLimit} bytes`
+  );
 });
 
 // 14. Multi-chunk memory optimization regression (stored + deflated >256 KiB images via Blob(chunks) + streaming UTF-8 Hungarian CSV)

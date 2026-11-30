@@ -383,10 +383,14 @@ function formatLimitMiB(bytes) {
 }
 
 /**
- * Az fflate@0.8.2 szinkron UnzipPassThrough és UnzipInflate osztályai önmagukban
- * nem implementálnak `.terminate()` metódust, ezért az Unzip `file.terminate()` hívása
- * hatástalan maradna. Ezek a csomagolók valódi megszakíthatóságot adnak:
- * `terminate()` után elengedik a belső dekódert és minden további push/ondata hívást eldobnak.
+ * Az fflate@0.8.2 szinkron UnzipPassThrough és UnzipInflate osztályai nem rendelkeznek `.terminate()`
+ * metódussal, így a nyers Unzip `file.terminate()` hívása hatástalan maradna.
+ * Fontos korlátozás: a szinkron `Inflate.prototype.push()` az `inflt()` ciklust az egész bemeneti
+ * szeletre (legfeljebb `UNZIP_CHUNK_BYTES = 8 KiB`) szinkron módon lefuttatja még az `ondata`
+ * meghívása előtt, ezért egy *már futó* `push()` hívás futás közben nem szakítható meg.
+ * Ezen csomagolók `terminate()` metódusa a belső `_inner` dekóder elengedésével (`null`) azt
+ * garantálja, hogy megszakítás után *további* `_inner.push()` hívás és dekódolás már ne fusson le
+ * (tehát nem pusztán a külső `ondata` callback szűréséről van szó).
  */
 export function createTerminableZipDecoders(fflate) {
   class TerminableUnzipPassThrough {
@@ -458,6 +462,7 @@ async function extractZipSafely(zipFile, { hasExternalCsv, onStats }) {
     entriesCompleted: 0,
     uncompressedBytesProcessed: 0,
     uncompressedBytesObserved: 0,
+    maxChunkUncompressedBytes: 0,
     decoderTerminations: 0,
     aborted: false
   };
@@ -570,6 +575,9 @@ async function extractZipSafely(zipFile, { hasExternalCsv, onStats }) {
 
         if (chunk && chunk.length > 0) {
           stats.uncompressedBytesObserved += chunk.length;
+          if (chunk.length > stats.maxChunkUncompressedBytes) {
+            stats.maxChunkUncompressedBytes = chunk.length;
+          }
           const nextEntryBytes = entryBytes + chunk.length;
           const nextTotalBytes = totalUncompressedBytes + chunk.length;
 
