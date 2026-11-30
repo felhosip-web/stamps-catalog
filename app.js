@@ -450,6 +450,7 @@ function setupLazyThumbnails(container) {
 
   const loadSlot = async (slot) => {
     const stampUuid = slot.getAttribute('data-stamp-uuid');
+    const stampId = slot.getAttribute('data-stamp-id') || null;
     if (!stampUuid || slot.dataset.loaded === '1') return;
     slot.dataset.loaded = '1';
 
@@ -462,7 +463,7 @@ function setupLazyThumbnails(container) {
     }
 
     try {
-      const blob = await getThumbnailBlob(stampUuid);
+      const blob = await getThumbnailBlob(stampUuid, stampId);
       if (!blob) {
         thumbUrlCache.set(stampUuid, null);
         return;
@@ -586,7 +587,7 @@ function renderItemsGrid(container, stamps) {
 
       return `
         <button type="button" class="stamp-card" data-open-id="${escapeHtml(s.id)}">
-          <div class="stamp-thumb" data-stamp-uuid="${escapeHtml(s.uuid || s.id)}">
+          <div class="stamp-thumb" data-stamp-uuid="${escapeHtml(s.uuid || s.id)}" data-stamp-id="${escapeHtml(s.id)}">
             <svg class="stamp-thumb-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 2"/>
               <circle cx="9" cy="9" r="1.5"/>

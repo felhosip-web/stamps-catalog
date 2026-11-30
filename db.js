@@ -555,23 +555,137 @@ export async function getImagesForStamp(stampUuid, stampId = null) {
 
 /**
  * Returns the front thumbnail Blob (or back if front doesn't exist) for lazy loading.
+ * Safely falls back to stampId only when the image does not belong to a different stamp.
  * @param {string} stampUuid
+ * @param {string | null} [stampId]
  */
-export async function getThumbnailBlob(stampUuid) {
-  if (!stampUuid) return null;
+export async function getThumbnailBlob(stampUuid, stampId = null) {
+  if (!stampUuid && !stampId) return null;
   const db = await openDB();
+
+  const pickPreferredBlob = (rows) => {
+    if (!rows || rows.length === 0) return null;
+    const front = rows.find((r) => r && r.blob && (r.side === 'front' || String(r.id).endsWith('_front')));
+    if (front && front.blob) return front.blob;
+    const back = rows.find((r) => r && r.blob && (r.side === 'back' || String(r.id).endsWith('_back')));
+    if (back && back.blob) return back.blob;
+    const anyRow = rows.find((r) => r && r.blob);
+    return anyRow ? anyRow.blob : null;
+  };
+
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([IMAGES_STORE], 'readonly');
-    const store = tx.objectStore(IMAGES_STORE);
-    const req = store.get(`${stampUuid}_front`);
+    const storeNames = db.objectStoreNames.contains(STAMPS_STORE)
+      ? [IMAGES_STORE, STAMPS_STORE]
+      : [IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readonly');
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+    const stampsStore = storeNames.includes(STAMPS_STORE) ? tx.objectStore(STAMPS_STORE) : null;
+
+    const runStampIdLookup = (targetStampId) => {
+      if (!targetStampId || !imagesStore.indexNames.contains('stampId')) {
+        resolve(null);
+        return;
+      }
+
+      const idReq = imagesStore.index('stampId').getAll(targetStampId);
+      idReq.onsuccess = () => {
+        const candidates = (idReq.result || []).filter((r) => r && r.blob);
+        if (candidates.length === 0) {
+          resolve(null);
+          return;
+        }
+
+        if (!stampsStore || !stampsStore.indexNames.contains('uuid')) {
+          resolve(pickPreferredBlob(candidates));
+          return;
+        }
+
+        // Filter out any candidate whose stampUuid actively belongs to a DIFFERENT stamp
+        const validCandidates = [];
+        let pending = candidates.length;
+
+        const finishCandidateCheck = () => {
+          pending -= 1;
+          if (pending === 0) {
+            resolve(pickPreferredBlob(validCandidates));
+          }
+        };
+
+        for (const row of candidates) {
+          if (!row.stampUuid || (stampUuid && row.stampUuid === stampUuid)) {
+            validCandidates.push(row);
+            finishCandidateCheck();
+            continue;
+          }
+
+          const ownerReq = stampsStore.index('uuid').get(row.stampUuid);
+          ownerReq.onsuccess = () => {
+            const owner = ownerReq.result;
+            if (!owner || owner.id === targetStampId) {
+              validCandidates.push(row);
+            }
+            finishCandidateCheck();
+          };
+          ownerReq.onerror = () => finishCandidateCheck();
+        }
+      };
+      idReq.onerror = () => resolve(null);
+    };
+
+    const tryStampIdFallback = () => {
+      if (stampId) {
+        runStampIdLookup(stampId);
+        return;
+      }
+      if (stampUuid && stampsStore && stampsStore.indexNames.contains('uuid')) {
+        const stampReq = stampsStore.index('uuid').get(stampUuid);
+        stampReq.onsuccess = () => {
+          const foundStamp = stampReq.result;
+          runStampIdLookup(foundStamp && foundStamp.id ? foundStamp.id : null);
+        };
+        stampReq.onerror = () => resolve(null);
+        return;
+      }
+      resolve(null);
+    };
+
+    const tryUuidIndexOrFallback = () => {
+      if (stampUuid && imagesStore.indexNames.contains('stampUuid')) {
+        const idxReq = imagesStore.index('stampUuid').getAll(stampUuid);
+        idxReq.onsuccess = () => {
+          const blob = pickPreferredBlob(idxReq.result || []);
+          if (blob) {
+            resolve(blob);
+            return;
+          }
+          tryStampIdFallback();
+        };
+        idxReq.onerror = () => tryStampIdFallback();
+      } else {
+        tryStampIdFallback();
+      }
+    };
+
+    if (!stampUuid) {
+      tryStampIdFallback();
+      return;
+    }
+
+    const req = imagesStore.get(`${stampUuid}_front`);
     req.onsuccess = () => {
       if (req.result && req.result.blob) {
         resolve(req.result.blob);
         return;
       }
-      const backReq = store.get(`${stampUuid}_back`);
-      backReq.onsuccess = () => resolve(backReq.result ? backReq.result.blob : null);
-      backReq.onerror = () => resolve(null);
+      const backReq = imagesStore.get(`${stampUuid}_back`);
+      backReq.onsuccess = () => {
+        if (backReq.result && backReq.result.blob) {
+          resolve(backReq.result.blob);
+          return;
+        }
+        tryUuidIndexOrFallback();
+      };
+      backReq.onerror = () => tryUuidIndexOrFallback();
     };
     req.onerror = () => reject(req.error);
   });
@@ -592,7 +706,9 @@ export async function getAllImages() {
 
 /**
  * Imports records and images in ONE atomic transaction.
- * Supports matching images by uuid or legacy id.
+ * Preserves existing stable UUIDs on displayed ID matches, keeps byUuid/byId
+ * strictly synchronized, handles front/back images independently, and aborts
+ * cleanly on conflicting cross-record identifiers.
  * @param {Array<{ record?: Record<string, any>, imageKey?: string, frontBlob?: Blob|null, backBlob?: Blob|null }>} items
  * @param {{ replaceAll?: boolean }} options
  */
@@ -605,157 +721,318 @@ export async function importBatchInTransaction(items, options = {}) {
     const stampsStore = tx.objectStore(STAMPS_STORE);
     const imagesStore = tx.objectStore(IMAGES_STORE);
 
+    /** @type {Error | null} */
+    let customAbortError = null;
+    const abortWith = (err) => {
+      customAbortError = err instanceof Error ? err : new Error(String(err));
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborting
+      }
+    };
+
     if (replaceAll) {
       stampsStore.clear();
       imagesStore.clear();
     }
 
-    const existingReq = stampsStore.getAll();
-    existingReq.onsuccess = () => {
-      const existingStamps = replaceAll ? [] : (existingReq.result || []);
-      let maxNum = replaceAll ? 0 : getMeta().maxSeq;
+    const getImageSide = (img) => (img && (img.side === 'back' || String(img.id).endsWith('_back')) ? 'back' : 'front');
 
-      /** @type {Map<string, any>} */
-      const byId = new Map();
-      /** @type {Map<string, any>} */
-      const byUuid = new Map();
+    const processBatch = (existingStamps, existingImages) => {
+      try {
+        let maxNum = replaceAll ? 0 : getMeta().maxSeq;
 
-      for (const s of existingStamps) {
-        byId.set(s.id, s);
-        if (s.uuid) byUuid.set(s.uuid, s);
-        const n = parseIdSequence(s.id);
-        if (n > maxNum) maxNum = n;
-      }
+        /** @type {Map<string, any>} */
+        const byId = new Map();
+        /** @type {Map<string, any>} */
+        const byUuid = new Map();
 
-      for (const item of items) {
-        if (item.record && item.record.id) {
-          const n = parseIdSequence(item.record.id);
+        for (const s of existingStamps) {
+          byId.set(s.id, s);
+          if (s.uuid) byUuid.set(s.uuid, s);
+          const n = parseIdSequence(s.id);
           if (n > maxNum) maxNum = n;
         }
-      }
 
-      const nowIso = new Date().toISOString();
-      let importedCount = 0;
-      let imageCount = 0;
-
-      for (const item of items) {
-        if (item.record) {
-          const incomingUuid = item.record.uuid ? String(item.record.uuid).trim() : '';
-          let id = String(item.record.id || '').trim();
-
-          const matchedByUuid = incomingUuid ? byUuid.get(incomingUuid) : null;
-          if (matchedByUuid) {
-            id = matchedByUuid.id;
-          } else if (!id) {
-            maxNum += 1;
-            id = formatIdFromSequence(maxNum);
+        for (const item of items) {
+          if (item && item.record && item.record.id) {
+            const n = parseIdSequence(item.record.id);
+            if (n > maxNum) maxNum = n;
           }
+        }
 
-          const existingById = byId.get(id);
-          const uuid = incomingUuid || (existingById && existingById.uuid) || generateUuid();
+        /** @type {Map<string, any>} */
+        const imagesByKey = new Map();
+        /** @type {Map<string, any[]>} */
+        const imagesByStampId = new Map();
+        /** @type {Map<string, any[]>} */
+        const imagesByStampUuid = new Map();
 
-          const record = {
-            id,
-            uuid,
-            ev: item.record.ev !== undefined && item.record.ev !== null ? String(item.record.ev).trim() : '',
-            megnevezes: String(item.record.megnevezes || '').trim() || 'Névtelen bélyeg',
-            sorozatNeve: String(item.record.sorozatNeve || '').trim(),
-            tipus: String(item.record.tipus || DEFAULT_TYPES[0]).trim(),
-            allapot: String(item.record.allapot || DEFAULT_CONDITIONS[0]).trim(),
-            db: Math.max(1, parseInt(item.record.db, 10) || 1),
-            katalogusszam: String(item.record.katalogusszam || '').trim(),
-            blokkSorszam: String(item.record.blokkSorszam || '').trim(),
-            hely: String(item.record.hely || '').trim(),
-            becsultErtek: item.record.becsultErtek === '' || item.record.becsultErtek === null || item.record.becsultErtek === undefined || Number.isNaN(Number(item.record.becsultErtek))
-              ? null
-              : Number(item.record.becsultErtek),
-            megjegyzes: String(item.record.megjegyzes || '').trim(),
-            letrehozva: String(item.record.letrehozva || nowIso),
-            modositva: String(item.record.modositva || nowIso)
+        const indexImage = (img) => {
+          if (!img || !img.id) return;
+          imagesByKey.set(img.id, img);
+          if (img.stampId) {
+            const list = imagesByStampId.get(img.stampId) || [];
+            if (!list.some((x) => x.id === img.id)) list.push(img);
+            imagesByStampId.set(img.stampId, list);
+          }
+          if (img.stampUuid) {
+            const list = imagesByStampUuid.get(img.stampUuid) || [];
+            if (!list.some((x) => x.id === img.id)) list.push(img);
+            imagesByStampUuid.set(img.stampUuid, list);
+          }
+        };
+
+        const unindexImage = (imgId) => {
+          const old = imagesByKey.get(imgId);
+          if (!old) return;
+          imagesByKey.delete(imgId);
+          if (old.stampId && imagesByStampId.has(old.stampId)) {
+            imagesByStampId.set(
+              old.stampId,
+              imagesByStampId.get(old.stampId).filter((x) => x.id !== imgId)
+            );
+          }
+          if (old.stampUuid && imagesByStampUuid.has(old.stampUuid)) {
+            imagesByStampUuid.set(
+              old.stampUuid,
+              imagesByStampUuid.get(old.stampUuid).filter((x) => x.id !== imgId)
+            );
+          }
+        };
+
+        for (const img of existingImages) {
+          indexImage(img);
+        }
+
+        const isImageOwnedByOtherActiveStamp = (img, uuid, id) => {
+          if (!img || !img.stampUuid) return false;
+          if (img.stampUuid === uuid) return false;
+          const owner = byUuid.get(img.stampUuid);
+          return Boolean(owner && owner.id !== id);
+        };
+
+        const findSideCandidates = (uuid, id, side) => {
+          /** @type {any[]} */
+          const found = [];
+          const seen = new Set();
+          const addIfMatch = (img) => {
+            if (!img || seen.has(img.id)) return;
+            if (getImageSide(img) !== side) return;
+            if (isImageOwnedByOtherActiveStamp(img, uuid, id)) return;
+            seen.add(img.id);
+            found.push(img);
           };
 
-          stampsStore.put(record);
-          byId.set(record.id, record);
-          byUuid.set(record.uuid, record);
-          importedCount += 1;
+          addIfMatch(imagesByKey.get(`${uuid}_${side}`));
+          addIfMatch(imagesByKey.get(`${id}_${side}`));
+          for (const img of imagesByStampUuid.get(uuid) || []) addIfMatch(img);
+          for (const img of imagesByStampId.get(id) || []) addIfMatch(img);
+          return found;
+        };
 
-          if (item.frontBlob) {
-            imagesStore.put({
-              id: `${uuid}_front`,
-              stampUuid: uuid,
-              stampId: id,
-              side: 'front',
-              blob: item.frontBlob,
-              mimeType: item.frontBlob.type || 'image/jpeg',
-              updatedAt: nowIso
-            });
-            imageCount += 1;
+        const putNormalizedImage = (uuid, id, side, blob, nowIso, fallbackMime) => {
+          const targetKey = `${uuid}_${side}`;
+          const candidates = findSideCandidates(uuid, id, side);
+          for (const old of candidates) {
+            if (old.id !== targetKey) {
+              imagesStore.delete(old.id);
+              unindexImage(old.id);
+            }
           }
-          if (item.backBlob) {
-            imagesStore.put({
-              id: `${uuid}_back`,
-              stampUuid: uuid,
-              stampId: id,
-              side: 'back',
-              blob: item.backBlob,
-              mimeType: item.backBlob.type || 'image/jpeg',
-              updatedAt: nowIso
-            });
-            imageCount += 1;
-          }
-        } else if (item.imageKey) {
-          const key = item.imageKey;
-          const targetStamp = byUuid.get(key) || byId.get(key);
-          if (!targetStamp) continue;
+          const imgRecord = {
+            id: targetKey,
+            stampUuid: uuid,
+            stampId: id,
+            side,
+            blob,
+            mimeType: (blob && blob.type) || fallbackMime || 'image/jpeg',
+            updatedAt: nowIso
+          };
+          unindexImage(targetKey);
+          imagesStore.put(imgRecord);
+          indexImage(imgRecord);
+        };
 
-          const uuid = targetStamp.uuid;
-          const id = targetStamp.id;
-
-          if (item.frontBlob) {
-            imagesStore.put({
-              id: `${uuid}_front`,
-              stampUuid: uuid,
-              stampId: id,
-              side: 'front',
-              blob: item.frontBlob,
-              mimeType: item.frontBlob.type || 'image/jpeg',
-              updatedAt: nowIso
-            });
-            imageCount += 1;
+        const preserveOrMigrateSide = (uuid, id, side, nowIso) => {
+          const targetKey = `${uuid}_${side}`;
+          const existingCanonical = imagesByKey.get(targetKey);
+          if (existingCanonical && existingCanonical.blob) {
+            if (existingCanonical.stampUuid !== uuid || existingCanonical.stampId !== id) {
+              const updated = { ...existingCanonical, stampUuid: uuid, stampId: id, side };
+              unindexImage(targetKey);
+              imagesStore.put(updated);
+              indexImage(updated);
+            }
+            return;
           }
-          if (item.backBlob) {
-            imagesStore.put({
-              id: `${uuid}_back`,
-              stampUuid: uuid,
-              stampId: id,
-              side: 'back',
-              blob: item.backBlob,
-              mimeType: item.backBlob.type || 'image/jpeg',
-              updatedAt: nowIso
-            });
-            imageCount += 1;
+
+          const candidates = findSideCandidates(uuid, id, side).filter((c) => c && c.blob);
+          if (candidates.length === 0) return;
+
+          const source = candidates[0];
+          putNormalizedImage(uuid, id, side, source.blob, source.updatedAt || nowIso, source.mimeType);
+        };
+
+        const nowIso = new Date().toISOString();
+        let importedCount = 0;
+        let imageCount = 0;
+
+        for (const item of items) {
+          if (!item) continue;
+
+          if (item.record) {
+            const incomingUuid = item.record.uuid ? String(item.record.uuid).trim() : '';
+            const incomingId = item.record.id ? String(item.record.id).trim() : '';
+
+            const matchedByUuid = incomingUuid ? byUuid.get(incomingUuid) : null;
+            const matchedById = incomingId ? byId.get(incomingId) : null;
+
+            if (matchedByUuid && matchedById && matchedByUuid.id !== matchedById.id) {
+              abortWith(
+                new Error(
+                  `Ütköző rekordazonosítók az importban: a(z) "${incomingId}" azonosító és az "${incomingUuid}" UUID két különböző meglévő bélyeghez tartozik.`
+                )
+              );
+              return;
+            }
+
+            let id = incomingId;
+            if (matchedByUuid) {
+              id = matchedByUuid.id;
+            } else if (matchedById) {
+              id = matchedById.id;
+            } else if (!id) {
+              maxNum += 1;
+              id = formatIdFromSequence(maxNum);
+            }
+
+            const existingById = byId.get(id);
+            const previousRecord = matchedByUuid || existingById || null;
+
+            // Preserve existing stable UUID when merging by displayed ID
+            let uuid = '';
+            if (matchedByUuid && matchedByUuid.uuid) {
+              uuid = matchedByUuid.uuid;
+            } else if (existingById && existingById.uuid) {
+              uuid = existingById.uuid;
+            } else {
+              uuid = incomingUuid || generateUuid();
+            }
+
+            const record = {
+              id,
+              uuid,
+              ev: item.record.ev !== undefined && item.record.ev !== null ? String(item.record.ev).trim() : '',
+              megnevezes: String(item.record.megnevezes || '').trim() || 'Névtelen bélyeg',
+              sorozatNeve: String(item.record.sorozatNeve || '').trim(),
+              tipus: String(item.record.tipus || DEFAULT_TYPES[0]).trim(),
+              allapot: String(item.record.allapot || DEFAULT_CONDITIONS[0]).trim(),
+              db: Math.max(1, parseInt(item.record.db, 10) || 1),
+              katalogusszam: String(item.record.katalogusszam || '').trim(),
+              blokkSorszam: String(item.record.blokkSorszam || '').trim(),
+              hely: String(item.record.hely || '').trim(),
+              becsultErtek:
+                item.record.becsultErtek === '' ||
+                item.record.becsultErtek === null ||
+                item.record.becsultErtek === undefined ||
+                Number.isNaN(Number(item.record.becsultErtek))
+                  ? null
+                  : Number(item.record.becsultErtek),
+              megjegyzes: String(item.record.megjegyzes || '').trim(),
+              letrehozva: String(item.record.letrehozva || nowIso),
+              modositva: String(item.record.modositva || nowIso)
+            };
+
+            // Keep byId and byUuid strictly 1-to-1 synchronized
+            if (previousRecord && previousRecord.uuid && previousRecord.uuid !== record.uuid) {
+              byUuid.delete(previousRecord.uuid);
+            }
+            for (const [mappedUuid, mappedRec] of byUuid.entries()) {
+              if (mappedRec && mappedRec.id === record.id && mappedUuid !== record.uuid) {
+                byUuid.delete(mappedUuid);
+              }
+            }
+
+            stampsStore.put(record);
+            byId.set(record.id, record);
+            byUuid.set(record.uuid, record);
+            importedCount += 1;
+
+            if (item.frontBlob) {
+              putNormalizedImage(uuid, id, 'front', item.frontBlob, nowIso);
+              imageCount += 1;
+            } else {
+              preserveOrMigrateSide(uuid, id, 'front', nowIso);
+            }
+
+            if (item.backBlob) {
+              putNormalizedImage(uuid, id, 'back', item.backBlob, nowIso);
+              imageCount += 1;
+            } else {
+              preserveOrMigrateSide(uuid, id, 'back', nowIso);
+            }
+          } else if (item.imageKey) {
+            const key = String(item.imageKey).trim();
+            const targetStamp = byUuid.get(key) || byId.get(key);
+            if (!targetStamp) continue;
+
+            const uuid = targetStamp.uuid || generateUuid();
+            const id = targetStamp.id;
+
+            if (!targetStamp.uuid) {
+              targetStamp.uuid = uuid;
+              stampsStore.put(targetStamp);
+              byUuid.set(uuid, targetStamp);
+            }
+
+            if (item.frontBlob) {
+              putNormalizedImage(uuid, id, 'front', item.frontBlob, nowIso);
+              imageCount += 1;
+            }
+            if (item.backBlob) {
+              putNormalizedImage(uuid, id, 'back', item.backBlob, nowIso);
+              imageCount += 1;
+            }
           }
         }
+
+        tx.oncomplete = () => {
+          if (replaceAll) {
+            saveMeta({
+              maxSeq: maxNum,
+              lastExportAt: getMeta().lastExportAt,
+              lastModifiedAt: Date.now(),
+              firstChangeSinceExportAt: Date.now(),
+              hasChangesSinceExport: true
+            });
+          } else {
+            recordDataChange(maxNum);
+          }
+          resolve({ importedCount, imageCount });
+        };
+      } catch (err) {
+        abortWith(err);
       }
-
-      tx.oncomplete = () => {
-        if (replaceAll) {
-          saveMeta({
-            maxSeq: maxNum,
-            lastExportAt: getMeta().lastExportAt,
-            lastModifiedAt: Date.now(),
-            firstChangeSinceExportAt: Date.now(),
-            hasChangesSinceExport: true
-          });
-        } else {
-          recordDataChange(maxNum);
-        }
-        resolve({ importedCount, imageCount });
-      };
     };
 
-    existingReq.onerror = () => tx.abort();
-    tx.onerror = () => reject(tx.error || new Error('Sikertelen importálás.'));
-    tx.onabort = () => reject(tx.error || new Error('Az importálási tranzakció megszakadt.'));
+    const existingReq = stampsStore.getAll();
+    existingReq.onsuccess = () => {
+      if (replaceAll) {
+        processBatch([], []);
+        return;
+      }
+      const existingImagesReq = imagesStore.getAll();
+      existingImagesReq.onsuccess = () => {
+        processBatch(existingReq.result || [], existingImagesReq.result || []);
+      };
+      existingImagesReq.onerror = () =>
+        abortWith(existingImagesReq.error || new Error('Képadatok olvasása sikertelen.'));
+    };
+
+    existingReq.onerror = () => abortWith(existingReq.error || new Error('Bélyegadatok olvasása sikertelen.'));
+    tx.onerror = () => reject(customAbortError || tx.error || new Error('Sikertelen importálás.'));
+    tx.onabort = () => reject(customAbortError || tx.error || new Error('Az importálási tranzakció megszakadt.'));
   });
 }

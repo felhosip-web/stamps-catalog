@@ -131,19 +131,46 @@ export async function exportImagesZipBlob() {
   }
 
   const stamps = await getAllStamps();
-  const uuidToId = new Map(stamps.map((s) => [s.uuid, s.id]));
+  /** @type {Map<string, string>} */
+  const uuidToId = new Map();
+  /** @type {Set<string>} */
+  const validIds = new Set();
+  for (const s of stamps) {
+    if (!s || !s.id) continue;
+    validIds.add(s.id);
+    if (s.uuid) uuidToId.set(s.uuid, s.id);
+  }
 
   const fflate = await loadFflate();
   /** @type {Record<string, Uint8Array>} */
   const files = {};
+  /** @type {Set<string>} */
+  const lockedByActiveUuid = new Set();
 
+  // Pass 1: active images linked by stampUuid take strict priority
   for (const img of images) {
-    if (!img || !img.blob) continue;
-    const displayId = (img.stampUuid && uuidToId.get(img.stampUuid)) || img.stampId;
+    if (!img || !img.blob || !img.stampUuid) continue;
+    const displayId = uuidToId.get(img.stampUuid);
     if (!displayId) continue;
 
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
     const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
+    const buffer = await img.blob.arrayBuffer();
+    files[fileName] = new Uint8Array(buffer);
+    lockedByActiveUuid.add(fileName);
+  }
+
+  // Pass 2: fallback by stampId only for legacy/unowned images whose target slot isn't already owned by an active UUID
+  for (const img of images) {
+    if (!img || !img.blob) continue;
+    if (img.stampUuid && uuidToId.has(img.stampUuid)) continue;
+    const displayId = img.stampId && validIds.has(img.stampId) ? img.stampId : null;
+    if (!displayId) continue;
+
+    const isBack = img.side === 'back' || String(img.id).endsWith('_back');
+    const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
+    if (lockedByActiveUuid.has(fileName) || files[fileName]) continue;
+
     const buffer = await img.blob.arrayBuffer();
     files[fileName] = new Uint8Array(buffer);
   }
@@ -376,19 +403,19 @@ export async function importCollection({ csvFile = null, zipFile = null, replace
     const uuid = rec.uuid ? String(rec.uuid).trim() : '';
     const id = rec.id ? String(rec.id).trim() : '';
 
-    let imgs = undefined;
-    if (uuid && imageMap.has(uuid)) {
-      imgs = imageMap.get(uuid);
-      attachedKeys.add(uuid);
-    } else if (id && imageMap.has(id)) {
-      imgs = imageMap.get(id);
-      attachedKeys.add(id);
-    }
+    const byUuidImgs = uuid && imageMap.has(uuid) ? imageMap.get(uuid) : null;
+    const byIdImgs = id && id !== uuid && imageMap.has(id) ? imageMap.get(id) : null;
+
+    if (byUuidImgs) attachedKeys.add(uuid);
+    if (byIdImgs) attachedKeys.add(id);
+
+    const frontBlob = (byUuidImgs && byUuidImgs.frontBlob) || (byIdImgs && byIdImgs.frontBlob) || null;
+    const backBlob = (byUuidImgs && byUuidImgs.backBlob) || (byIdImgs && byIdImgs.backBlob) || null;
 
     items.push({
       record: rec,
-      frontBlob: imgs ? imgs.frontBlob || null : null,
-      backBlob: imgs ? imgs.backBlob || null : null
+      frontBlob,
+      backBlob
     });
   }
 
