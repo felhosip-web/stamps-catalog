@@ -29,6 +29,7 @@ export async function loadFflate() {
 
 const CSV_HEADERS = [
   'id',
+  'uuid',
   'év',
   'megnevezés',
   'sorozatNeve',
@@ -66,6 +67,7 @@ export function buildCsvContent(stamps) {
     rows.push(
       [
         escapeCsvCell(s.id),
+        escapeCsvCell(s.uuid),
         escapeCsvCell(s.ev),
         escapeCsvCell(s.megnevezes),
         escapeCsvCell(s.sorozatNeve),
@@ -120,7 +122,7 @@ export async function exportCsvBlob() {
 }
 
 /**
- * Generates the ZIP Blob containing images named {id}.jpg (and {id}_hatoldal.jpg if present).
+ * Generates the ZIP Blob containing images named {id}.jpg (and {id}_h.jpg if back side is present).
  */
 export async function exportImagesZipBlob() {
   const images = await getAllImages();
@@ -128,14 +130,20 @@ export async function exportImagesZipBlob() {
     return { blob: null, count: 0 };
   }
 
+  const stamps = await getAllStamps();
+  const uuidToId = new Map(stamps.map((s) => [s.uuid, s.id]));
+
   const fflate = await loadFflate();
   /** @type {Record<string, Uint8Array>} */
   const files = {};
 
   for (const img of images) {
-    if (!img || !img.blob || !img.stampId) continue;
+    if (!img || !img.blob) continue;
+    const displayId = (img.stampUuid && uuidToId.get(img.stampUuid)) || img.stampId;
+    if (!displayId) continue;
+
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
-    const fileName = isBack ? `${img.stampId}_hatoldal.jpg` : `${img.stampId}.jpg`;
+    const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
     const buffer = await img.blob.arrayBuffer();
     files[fileName] = new Uint8Array(buffer);
   }
@@ -264,6 +272,7 @@ function normalizeHeader(h) {
 
 const HEADER_TO_FIELD = {
   id: 'id',
+  uuid: 'uuid',
   ev: 'ev',
   year: 'ev',
   megnevezes: 'megnevezes',
@@ -340,7 +349,7 @@ export async function importCollection({ csvFile = null, zipFile = null, replace
         continue;
       }
 
-      const imgMatch = /^(.+?)(?:_(hatoldal|back))?\.(jpe?g|png|webp)$/i.exec(baseName);
+      const imgMatch = /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|webp)$/i.exec(baseName);
       if (!imgMatch) continue;
 
       const stampId = imgMatch[1].trim();
@@ -361,12 +370,21 @@ export async function importCollection({ csvFile = null, zipFile = null, replace
 
   const records = csvText ? csvToStampRecords(csvText) : [];
   const items = [];
-  const attachedIds = new Set();
+  const attachedKeys = new Set();
 
   for (const rec of records) {
+    const uuid = rec.uuid ? String(rec.uuid).trim() : '';
     const id = rec.id ? String(rec.id).trim() : '';
-    const imgs = id ? imageMap.get(id) : undefined;
-    if (id) attachedIds.add(id);
+
+    let imgs = undefined;
+    if (uuid && imageMap.has(uuid)) {
+      imgs = imageMap.get(uuid);
+      attachedKeys.add(uuid);
+    } else if (id && imageMap.has(id)) {
+      imgs = imageMap.get(id);
+      attachedKeys.add(id);
+    }
+
     items.push({
       record: rec,
       frontBlob: imgs ? imgs.frontBlob || null : null,
@@ -374,11 +392,11 @@ export async function importCollection({ csvFile = null, zipFile = null, replace
     });
   }
 
-  // If ZIP was imported without CSV (or has extra images matching existing IDs)
-  for (const [stampId, imgs] of imageMap.entries()) {
-    if (attachedIds.has(stampId)) continue;
+  // If ZIP was imported without CSV (or has extra images matching existing uuid/id)
+  for (const [imageKey, imgs] of imageMap.entries()) {
+    if (attachedKeys.has(imageKey)) continue;
     items.push({
-      stampIdForImageOnly: stampId,
+      imageKey,
       frontBlob: imgs.frontBlob || null,
       backBlob: imgs.backBlob || null
     });

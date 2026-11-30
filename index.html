@@ -67,7 +67,7 @@
         <div id="backup-reminder-banner" class="reminder-banner" role="region" aria-label="Mentési emlékeztető" hidden>
           <div class="reminder-text">
             <strong>Biztonsági mentés javasolt</strong>
-            <span>Több mint 7 napja nem készült export a legutóbbi módosítás óta.</span>
+            <span id="backup-reminder-desc">Több mint 7 napja nem készült export a legutóbbi módosítás óta.</span>
           </div>
           <div class="reminder-actions">
             <button type="button" id="reminder-export-btn" class="btn btn-primary btn-compact">
@@ -413,9 +413,18 @@
             <article class="settings-card">
               <h2 class="card-heading">Exportálás (biztonsági mentés)</h2>
               <p class="helper-text">
-                A CSV fájl UTF-8 BOM kódolással és pontosvesszővel készül (Excel/LibreOffice-kompatibilis). A képek ZIP archívumban, azonosító szerinti fájlnévvel (<code class="inline-code">B0001.jpg</code>) kerülnek mentésre.
+                A CSV fájl UTF-8 BOM kódolással és pontosvesszővel készül (Excel/LibreOffice-kompatibilis), és tartalmazza az <code class="inline-code">id</code> valamint az <code class="inline-code">uuid</code> mezőt is. A képek ZIP archívumban, azonosító szerinti fájlnévvel (<code class="inline-code">B0001.jpg</code>, hátoldal: <code class="inline-code">B0001_h.jpg</code>) kerülnek mentésre.
               </p>
               <p id="last-export-status" class="status-line"></p>
+              <div class="reminder-setting-row">
+                <label for="backup-reminder-days-select" class="field-label">Mentési emlékeztető gyakorisága</label>
+                <select id="backup-reminder-days-select" class="select">
+                  <option value="7">7 naponta (ajánlott)</option>
+                  <option value="14">14 naponta</option>
+                  <option value="30">30 naponta</option>
+                  <option value="0">Kikapcsolva</option>
+                </select>
+              </div>
               <div class="button-row">
                 <button type="button" id="export-all-btn" class="btn btn-primary">
                   Teljes mentés (CSV + Képek ZIP)
@@ -489,8 +498,14 @@
 
             <article class="settings-card">
               <h2 class="card-heading">Alkalmazás és tárhely</h2>
+              <p class="status-line">
+                Jelenlegi verzió: <span id="app-version-display" class="mono-id">2026.12.01-1</span>
+              </p>
               <p id="storage-persist-status" class="status-line"></p>
               <div id="pwa-install-box" class="button-row">
+                <button type="button" id="check-updates-btn" class="btn btn-secondary">
+                  Frissítések keresése
+                </button>
                 <button type="button" id="settings-install-btn" class="btn btn-secondary" hidden>
                   Telepítés a kezdőképernyőre
                 </button>
@@ -501,6 +516,7 @@
                   Az alkalmazás telepített módban fut.
                 </span>
               </div>
+              <p id="update-check-status" class="muted-text update-status-line" hidden></p>
             </article>
           </div>
         </section>
@@ -592,6 +608,12 @@
 
     <!-- Toast Notification -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- PWA Update Available Toast -->
+    <div id="update-toast" class="toast update-toast" role="status" aria-live="polite" hidden>
+      <span class="update-toast-text">Új verzió érhető el</span>
+      <button type="button" id="update-apply-btn" class="btn btn-primary btn-compact">Frissítés</button>
+    </div>
 
     <script type="module" src="./app.js"></script>
   </body>

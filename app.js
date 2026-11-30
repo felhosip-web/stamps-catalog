@@ -18,6 +18,9 @@ import {
 } from './db.js';
 import { exportCollection, importCollection } from './export.js';
 
+const APP_VERSION = '2026.12.01-1';
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
 const state = {
   activeView: 'list', // 'list' | 'form' | 'summary' | 'settings'
   listMode: 'items', // 'items' | 'series'
@@ -46,10 +49,17 @@ const state = {
   detailStampId: /** @type {string|null} */ (null),
   detailObjectUrls: /** @type {string[]} */ ([]),
 
-  // PWA install state
+  // PWA install & update state
   deferredInstallPrompt: /** @type {any} */ (null),
   isInstalled: false,
-  isIOS: false
+  isIOS: false,
+  appVersion: APP_VERSION,
+  swRegistration: /** @type {ServiceWorkerRegistration | null} */ (null),
+  waitingWorker: /** @type {ServiceWorker | null} */ (null),
+  userRequestedReload: false,
+  controllerChangedPendingReload: false,
+  refreshing: false,
+  formDirty: false
 };
 
 /** @type {Map<string, string | null>} */
@@ -258,6 +268,13 @@ function updateBackupReminderBanner() {
   const banner = $('backup-reminder-banner');
   if (!banner) return;
   const shouldShow = !state.reminderDismissed && shouldShowBackupReminder(state.stamps.length);
+  if (shouldShow) {
+    const days = state.settings.reminderDays ?? 7;
+    const desc = $('backup-reminder-desc');
+    if (desc) {
+      desc.textContent = `Több mint ${days} napja nem készült export a legutóbbi módosítás óta.`;
+    }
+  }
   banner.hidden = !shouldShow;
 }
 
@@ -423,16 +440,16 @@ function setupLazyThumbnails(container) {
     thumbObserver = null;
   }
 
-  const slots = container.querySelectorAll('.stamp-thumb[data-stamp-id]');
+  const slots = container.querySelectorAll('.stamp-thumb[data-stamp-uuid]');
   if (slots.length === 0) return;
 
   const loadSlot = async (slot) => {
-    const stampId = slot.getAttribute('data-stamp-id');
-    if (!stampId || slot.dataset.loaded === '1') return;
+    const stampUuid = slot.getAttribute('data-stamp-uuid');
+    if (!stampUuid || slot.dataset.loaded === '1') return;
     slot.dataset.loaded = '1';
 
-    if (thumbUrlCache.has(stampId)) {
-      const cachedUrl = thumbUrlCache.get(stampId);
+    if (thumbUrlCache.has(stampUuid)) {
+      const cachedUrl = thumbUrlCache.get(stampUuid);
       if (cachedUrl) {
         renderThumbImg(slot, cachedUrl);
       }
@@ -440,13 +457,13 @@ function setupLazyThumbnails(container) {
     }
 
     try {
-      const blob = await getThumbnailBlob(stampId);
+      const blob = await getThumbnailBlob(stampUuid);
       if (!blob) {
-        thumbUrlCache.set(stampId, null);
+        thumbUrlCache.set(stampUuid, null);
         return;
       }
       const url = URL.createObjectURL(blob);
-      thumbUrlCache.set(stampId, url);
+      thumbUrlCache.set(stampUuid, url);
       if (slot.isConnected) {
         renderThumbImg(slot, url);
       }
@@ -564,7 +581,7 @@ function renderItemsGrid(container, stamps) {
 
       return `
         <button type="button" class="stamp-card" data-open-id="${escapeHtml(s.id)}">
-          <div class="stamp-thumb" data-stamp-id="${escapeHtml(s.id)}">
+          <div class="stamp-thumb" data-stamp-uuid="${escapeHtml(s.uuid || s.id)}">
             <svg class="stamp-thumb-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 2"/>
               <circle cx="9" cy="9" r="1.5"/>
@@ -723,6 +740,7 @@ async function openNewStampForm(prefill = null) {
 
   state.editingId = null;
   state.editingCreatedAt = null;
+  state.formDirty = false;
   state.frontAction = 'delete';
   state.backAction = 'delete';
 
@@ -768,6 +786,7 @@ async function openEditStampForm(stampId) {
 
   state.editingId = stamp.id;
   state.editingCreatedAt = stamp.letrehozva || null;
+  state.formDirty = false;
 
   $('heading-form').textContent = 'Bélyeg szerkesztése';
   $('form-id-display').textContent = stamp.id;
@@ -788,7 +807,7 @@ async function openEditStampForm(stampId) {
   setActiveView('form');
 
   try {
-    const imgs = await getImagesForStamp(stamp.id);
+    const imgs = await getImagesForStamp(stamp.uuid, stamp.id);
     if (imgs.front && imgs.front.blob) {
       state.frontPreviewUrl = URL.createObjectURL(imgs.front.blob);
       const kb = Math.round(imgs.front.blob.size / 1024);
@@ -824,6 +843,7 @@ async function handlePhotoSelected(side, file) {
       state.backPreviewUrl = url;
     }
 
+    state.formDirty = true;
     updatePhotoSlotUI(side, url, `${width}×${height} px · ${kb} KB`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Nem sikerült feldolgozni a képet.');
@@ -846,6 +866,7 @@ function removeFormPhoto(side) {
     $('back-camera-input').value = '';
     $('back-file-input').value = '';
   }
+  state.formDirty = true;
   updatePhotoSlotUI(side, null, '');
 }
 
@@ -887,7 +908,8 @@ async function handleFormSubmit(e) {
       backBlob: state.backBlob
     });
 
-    invalidateThumbCache(saved.id);
+    invalidateThumbCache(saved.uuid || saved.id);
+    state.formDirty = false;
     resetFormImagesState();
     await reloadStamps();
     setActiveView('list');
@@ -927,7 +949,7 @@ async function openDetailModal(stampId) {
   detailBody.innerHTML = '<p class="muted-text">Adatok betöltése…</p>';
   $('detail-modal').hidden = false;
 
-  const imgs = await getImagesForStamp(stamp.id);
+  const imgs = await getImagesForStamp(stamp.uuid, stamp.id);
   const photoBlocks = [];
 
   if (imgs.front && imgs.front.blob) {
@@ -966,7 +988,8 @@ async function openDetailModal(stampId) {
     { label: 'Becsült érték', value: formatCurrency(stamp.becsultErtek) || '—' },
     { label: 'Megjegyzés', value: stamp.megjegyzes || '—', full: true },
     { label: 'Létrehozva', value: formatDateTime(stamp.letrehozva) },
-    { label: 'Módosítva', value: formatDateTime(stamp.modositva) }
+    { label: 'Módosítva', value: formatDateTime(stamp.modositva) },
+    { label: 'UUID', value: stamp.uuid || '—', full: true }
   ];
 
   const kvHtml = `
@@ -1034,8 +1057,8 @@ async function renderSummaryView() {
   let stampsWithImagesCount = 0;
   try {
     const imgs = await getAllImages();
-    const ids = new Set(imgs.map((i) => i.stampId));
-    stampsWithImagesCount = ids.size;
+    const refs = new Set(imgs.map((i) => i.stampUuid || i.stampId));
+    stampsWithImagesCount = refs.size;
   } catch {
     stampsWithImagesCount = 0;
   }
@@ -1115,8 +1138,15 @@ function renderSettingsView() {
       }`
     : 'Még nem készült exportált biztonsági mentés.';
 
+  const reminderSelect = /** @type {HTMLSelectElement | null} */ ($('backup-reminder-days-select'));
+  if (reminderSelect) {
+    reminderSelect.value = String(state.settings.reminderDays ?? 7);
+  }
+
   renderEditableOptionList('types', 'settings-types-list', state.settings.types);
   renderEditableOptionList('conditions', 'settings-conditions-list', state.settings.conditions);
+
+  $('app-version-display').textContent = state.appVersion;
 
   const st = state.storageStatus;
   const mbUsed = st.usage ? (st.usage / (1024 * 1024)).toFixed(2) : '0.00';
@@ -1423,9 +1453,17 @@ function bindEvents() {
     input.value = String(val);
   });
 
-  // Form submit & cancel
-  $('stamp-form').addEventListener('submit', handleFormSubmit);
+  // Form submit, dirty tracking & cancel
+  const stampForm = $('stamp-form');
+  stampForm.addEventListener('input', () => {
+    state.formDirty = true;
+  });
+  stampForm.addEventListener('change', () => {
+    state.formDirty = true;
+  });
+  stampForm.addEventListener('submit', handleFormSubmit);
   const cancelForm = () => {
+    state.formDirty = false;
     resetFormImagesState();
     setActiveView('list');
   };
@@ -1490,8 +1528,8 @@ function bindEvents() {
     if (!ok) return;
 
     try {
-      await deleteStampWithImages(id);
-      invalidateThumbCache(id);
+      await deleteStampWithImages(id, stamp.uuid);
+      invalidateThumbCache(stamp.uuid || id);
       closeDetailModal();
       await reloadStamps();
       showToast(`Törölve: ${id}`);
@@ -1524,6 +1562,21 @@ function bindEvents() {
   $('export-csv-btn').addEventListener('click', () => runExport({ includeCsv: true, includeZip: false }));
   $('export-zip-btn').addEventListener('click', () => runExport({ includeCsv: false, includeZip: true }));
   $('import-run-btn').addEventListener('click', runImport);
+
+  $('backup-reminder-days-select').addEventListener('change', (e) => {
+    const days = Number(/** @type {HTMLSelectElement} */ (e.target).value);
+    state.settings = saveSettings({
+      ...state.settings,
+      reminderDays: days
+    });
+    state.reminderDismissed = false;
+    updateBackupReminderBanner();
+    showToast(
+      days > 0
+        ? `Mentési emlékeztető: ${days} naponta.`
+        : 'Mentési emlékeztető kikapcsolva.'
+    );
+  });
 
   // Settings Editable Types & Conditions
   $('add-type-form').addEventListener('submit', (e) => {
@@ -1612,9 +1665,11 @@ function bindEvents() {
     renderSettingsView();
   });
 
-  // PWA Install events
+  // PWA Install & Update events
   $('top-install-btn').addEventListener('click', triggerPwaInstall);
   $('settings-install-btn').addEventListener('click', triggerPwaInstall);
+  $('check-updates-btn').addEventListener('click', checkForUpdatesManually);
+  $('update-apply-btn').addEventListener('click', applyWaitingUpdate);
   $('settings-ios-guide-btn').addEventListener('click', () => {
     $('ios-modal').hidden = false;
   });
@@ -1657,6 +1712,166 @@ function resetAllFilters() {
   renderListView();
 }
 
+function isFormOpenOrDirty() {
+  return state.activeView === 'form' || state.formDirty;
+}
+
+function showUpdateToast(worker = null) {
+  if (worker) {
+    state.waitingWorker = worker;
+  }
+  const toast = $('update-toast');
+  if (toast) {
+    toast.hidden = false;
+  }
+}
+
+function applyWaitingUpdate() {
+  state.userRequestedReload = true;
+
+  if (state.controllerChangedPendingReload) {
+    if (!state.refreshing) {
+      state.refreshing = true;
+      window.location.reload();
+    }
+    return;
+  }
+
+  const waiting = state.waitingWorker || state.swRegistration?.waiting || null;
+  if (waiting) {
+    waiting.postMessage('SKIP_WAITING');
+  } else if (!state.refreshing) {
+    state.refreshing = true;
+    window.location.reload();
+  }
+}
+
+function queryActiveWorkerVersion(worker) {
+  if (!worker || typeof MessageChannel === 'undefined') return;
+  try {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (event) => {
+      if (event.data && event.data.version) {
+        state.appVersion = String(event.data.version);
+        const el = $('app-version-display');
+        if (el) el.textContent = state.appVersion;
+      }
+    };
+    worker.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+  } catch {
+    // Fallback to APP_VERSION constant
+  }
+}
+
+function waitForWorkerInstall(worker) {
+  return new Promise((resolve) => {
+    if (!worker) {
+      resolve(false);
+      return;
+    }
+    if (worker.state === 'installed') {
+      resolve(Boolean(navigator.serviceWorker.controller));
+      return;
+    }
+    if (worker.state === 'redundant' || worker.state === 'activated') {
+      resolve(false);
+      return;
+    }
+
+    const timeout = window.setTimeout(() => {
+      worker.removeEventListener('statechange', onStateChange);
+      resolve(false);
+    }, 8000);
+
+    const onStateChange = () => {
+      if (worker.state === 'installed') {
+        clearTimeout(timeout);
+        worker.removeEventListener('statechange', onStateChange);
+        resolve(Boolean(navigator.serviceWorker.controller));
+      } else if (worker.state === 'redundant' || worker.state === 'activated') {
+        clearTimeout(timeout);
+        worker.removeEventListener('statechange', onStateChange);
+        resolve(false);
+      }
+    };
+
+    worker.addEventListener('statechange', onStateChange);
+  });
+}
+
+async function checkForUpdatesManually() {
+  const btn = /** @type {HTMLButtonElement} */ ($('check-updates-btn'));
+  const statusEl = $('update-check-status');
+  const setStatus = (text) => {
+    if (statusEl) {
+      statusEl.textContent = text;
+      statusEl.hidden = false;
+    }
+  };
+
+  if (!('serviceWorker' in navigator) || !state.swRegistration) {
+    setStatus('A frissítés-ellenőrzés ebben a böngészőkörnyezetben nem elérhető.');
+    showToast('A frissítés-ellenőrzés nem érhető el.');
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus('Frissítések keresése…');
+
+  try {
+    await state.swRegistration.update();
+
+    if (state.swRegistration.waiting && navigator.serviceWorker.controller) {
+      showUpdateToast(state.swRegistration.waiting);
+      setStatus('Új verzió érhető el.');
+      showToast('Új verzió érhető el');
+      return;
+    }
+
+    if (state.swRegistration.installing) {
+      const hasUpdate = await waitForWorkerInstall(state.swRegistration.installing);
+      if (hasUpdate) {
+        const waiting = state.swRegistration.waiting || state.swRegistration.installing;
+        showUpdateToast(waiting);
+        setStatus('Új verzió érhető el.');
+        showToast('Új verzió érhető el');
+        return;
+      }
+    }
+
+    setStatus('Naprakész vagy.');
+    showToast('Naprakész vagy');
+  } catch {
+    setStatus('Nem sikerült ellenőrizni a frissítéseket.');
+    showToast('Nem sikerült ellenőrizni a frissítéseket.');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function attachRegistrationListeners(registration) {
+  state.swRegistration = registration;
+
+  if (registration.active) {
+    queryActiveWorkerVersion(registration.active);
+  }
+
+  if (registration.waiting && navigator.serviceWorker.controller) {
+    showUpdateToast(registration.waiting);
+  }
+
+  registration.addEventListener('updatefound', () => {
+    const newWorker = registration.installing;
+    if (!newWorker) return;
+
+    newWorker.addEventListener('statechange', () => {
+      if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+        showUpdateToast(newWorker);
+      }
+    });
+  });
+}
+
 function initPwa() {
   state.isInstalled =
     window.matchMedia('(display-mode: standalone)').matches ||
@@ -1678,10 +1893,51 @@ function initPwa() {
   });
 
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./service-worker.js').catch(() => {
+    let hadController = Boolean(navigator.serviceWorker.controller);
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) {
+        hadController = true;
+        return;
+      }
+      if (state.refreshing) return;
+
+      if (!state.userRequestedReload && isFormOpenOrDirty()) {
+        state.controllerChangedPendingReload = true;
+        showUpdateToast(state.waitingWorker);
+        return;
+      }
+
+      state.refreshing = true;
+      window.location.reload();
+    });
+
+    window.addEventListener('load', async () => {
+      try {
+        const registration = await navigator.serviceWorker.register('./service-worker.js', {
+          updateViaCache: 'none'
+        });
+        attachRegistrationListeners(registration);
+
+        // Check on startup
+        registration.update().catch(() => {});
+
+        // Check when returning to foreground
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && state.swRegistration) {
+            state.swRegistration.update().catch(() => {});
+          }
+        });
+
+        // Check every 30 minutes
+        window.setInterval(() => {
+          if (state.swRegistration) {
+            state.swRegistration.update().catch(() => {});
+          }
+        }, UPDATE_CHECK_INTERVAL_MS);
+      } catch {
         // Ignore registration error in restricted preview environments
-      });
+      }
     });
   }
 

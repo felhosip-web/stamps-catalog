@@ -31,9 +31,9 @@ Offline működő, mobilra optimalizált magyar nyelvű bélyeggyűjtemény-nyil
 Mivel az adatok a telefon vagy számítógép böngészőjében tárolódnak, rendszeres biztonsági mentés javasolt (különösen készülékcsere vagy böngészőadatok törlése előtt).
 
 - **Mentés (Export):** A **Beállítások → Exportálás** részben indítható a **Teljes mentés (CSV + Képek ZIP)**, illetve külön a **Csak CSV** és a **Csak képek ZIP**.
-  - A CSV fájl **UTF-8 BOM** kódolással és **pontosvesszővel (`;`)** készül, így Microsoft Excelben és LibreOffice Calc-ban is ékezethelyesen megnyitható.
-  - A képek ZIP archívumban készülnek (`fflate` segítségével), `B0001.jpg` (és hátoldal esetén `B0001_hatoldal.jpg`) fájlnévvel.
-- **Mentési emlékeztető:** Ha az utolsó exportálás óta több mint **7 nap** telt el és történt adatváltozás, az alkalmazás tetején figyelmeztető sáv jelenik meg a **Mentés most** gombbal.
+  - A CSV fájl **UTF-8 BOM** kódolással és **pontosvesszővel (`;`)** készül, így Microsoft Excelben és LibreOffice Calc-ban is ékezethelyesen megnyitható, és tartalmazza a megjelenített `id` (`B0001`) mellett az egyedi `uuid` mezőt is.
+  - A képek ZIP archívumban készülnek (`fflate` segítségével), `B0001.jpg` (hátoldal esetén `B0001_h.jpg`) fájlnévvel; visszatöltéskor az `uuid` alapján, annak hiányában pedig a `B0001` azonosító alapján párosítja a rendszer a képeket.
+- **Mentési emlékeztető:** Ha a beállított időszaknál (alapértelmezés szerint **7 nap**, a **Beállításokban** módosítható: 7, 14, 30 nap vagy kikapcsolható) régebben történt az utolsó exportálás és volt adatváltozás, az alkalmazás tetején figyelmeztető sáv jelenik meg a **Mentés most** gombbal.
 - **Visszatöltés (Import):** A **Beállítások → Importálás** részben válaszd ki a `.csv` fájlt és opcionálisan a képeket tartalmazó `.zip` archívumot. Választhatsz **Összefésülés** (meglévő azonosítók frissítése) vagy **Teljes csere** között.
 
 ---

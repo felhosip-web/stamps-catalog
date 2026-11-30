@@ -994,6 +994,14 @@ body {
   color: var(--text);
 }
 
+.reminder-setting-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  max-width: 320px;
+}
+
 .button-row {
   display: flex;
   flex-wrap: wrap;
@@ -1356,6 +1364,24 @@ body {
   font-weight: 600;
   box-shadow: var(--shadow-lg);
   text-align: center;
+}
+
+.update-toast {
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px 8px 16px;
+  text-align: left;
+}
+
+.update-toast-text {
+  white-space: nowrap;
+}
+
+.update-status-line {
+  margin: 10px 0 0;
 }
 
 /* Responsive Breakpoints */

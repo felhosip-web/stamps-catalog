@@ -1,6 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
@@ -11,17 +14,17 @@ export default defineConfig(() => {
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(rootDir, 'dist');
           if (!fs.existsSync(distDir)) return;
 
           for (const file of ['manifest.json', 'service-worker.js']) {
-            const src = path.resolve(__dirname, file);
+            const src = path.resolve(rootDir, file);
             if (fs.existsSync(src)) {
               fs.copyFileSync(src, path.resolve(distDir, file));
             }
           }
 
-          const srcIcons = path.resolve(__dirname, 'icons');
+          const srcIcons = path.resolve(rootDir, 'icons');
           const distIcons = path.resolve(distDir, 'icons');
           if (fs.existsSync(srcIcons)) {
             fs.cpSync(srcIcons, distIcons, { recursive: true, force: true });

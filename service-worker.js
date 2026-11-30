@@ -1,4 +1,5 @@
-const CACHE_NAME = 'belyegtar-v1';
+const VERSION = '2026.12.01-1';
+const CACHE_NAME = `belyegtar-${VERSION}`;
 const APP_SHELL = [
   './',
   './index.html',
@@ -20,19 +21,31 @@ self.addEventListener('install', (event) => {
       return Promise.allSettled(
         APP_SHELL.map((url) => cache.add(new Request(url, { cache: 'reload' })))
       );
-    }).then(() => self.skipWaiting())
+    })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (!event.data) return;
+  if (event.data === 'SKIP_WAITING' || event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  } else if (event.data.type === 'GET_VERSION' && event.ports && event.ports[0]) {
+    event.ports[0].postMessage({ version: VERSION });
+  }
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((key) => key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
+        )
       )
-    ).then(() => self.clients.claim())
+      .then(() => self.clients.claim())
   );
 });
 
