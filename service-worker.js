@@ -1,4 +1,4 @@
-const VERSION = '2026.12.01-1';
+const VERSION = '__APP_VERSION__';
 const CACHE_NAME = `belyegtar-${VERSION}`;
 const APP_SHELL = [
   './',
@@ -7,6 +7,7 @@ const APP_SHELL = [
   './app.js',
   './db.js',
   './export.js',
+  './version.js',
   './manifest.json',
   './icons/icon.svg',
   './icons/icon-192.png',

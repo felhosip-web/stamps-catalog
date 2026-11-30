@@ -17,7 +17,7 @@ export default defineConfig(() => {
           const distDir = path.resolve(rootDir, 'dist');
           if (!fs.existsSync(distDir)) return;
 
-          for (const file of ['manifest.json', 'service-worker.js']) {
+          for (const file of ['manifest.json', 'service-worker.js', 'version.js']) {
             const src = path.resolve(rootDir, file);
             if (fs.existsSync(src)) {
               fs.copyFileSync(src, path.resolve(distDir, file));

@@ -56,6 +56,6 @@ Az alkalmazás telepíthető önálló mobilalkalmazásként, és telepítés ut
 
 ## Közzététel GitHub Pages-en
 
-1. Töltsd fel a projekt fájljait (`index.html`, `style.css`, `app.js`, `db.js`, `export.js`, `manifest.json`, `service-worker.js`, `icons/`, `README.md`) egy GitHub repository gyökerébe.
-2. A GitHub repository **Settings → Pages** menüjében állítsd a **Source** mezőt `Deploy from a branch` értékre (`main` branch, `/ (root)` mappa).
-3. Minden útvonal relatív (`./`), így a kapott `https://<felhasznalo>.github.io/<repo>/` címen azonnal, build lépés nélkül működik.
+1. Töltsd fel a projekt fájljait (beleértve a `.github/workflows/pages.yml` munkafolyamatot is) a GitHub repositoryba.
+2. A GitHub repository **Settings → Pages** menüjében állítsd a **Build and deployment → Source** mezőt **GitHub Actions** értékre.
+3. Minden `main` (vagy `master`) branchre történő pushkor a `pages.yml` workflow automatikusan összeállítja a statikus fájlokat, behelyettesíti a verziószámot (`__APP_VERSION__`) a `version.js` és `service-worker.js` fájlokban, majd közzéteszi az oldalt a `https://<felhasznalo>.github.io/<repo>/` címen.

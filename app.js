@@ -17,9 +17,14 @@ import {
   shouldShowBackupReminder
 } from './db.js';
 import { exportCollection, importCollection } from './export.js';
+import { APP_VERSION } from './version.js';
 
-const APP_VERSION = '2026.12.01-1';
+const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
+function getDisplayVersion() {
+  return !APP_VERSION || APP_VERSION === VERSION_PLACEHOLDER ? 'fejlesztői verzió' : APP_VERSION;
+}
 
 const state = {
   activeView: 'list', // 'list' | 'form' | 'summary' | 'settings'
@@ -53,7 +58,7 @@ const state = {
   deferredInstallPrompt: /** @type {any} */ (null),
   isInstalled: false,
   isIOS: false,
-  appVersion: APP_VERSION,
+  appVersion: getDisplayVersion(),
   swRegistration: /** @type {ServiceWorkerRegistration | null} */ (null),
   waitingWorker: /** @type {ServiceWorker | null} */ (null),
   userRequestedReload: false,
@@ -1746,23 +1751,6 @@ function applyWaitingUpdate() {
   }
 }
 
-function queryActiveWorkerVersion(worker) {
-  if (!worker || typeof MessageChannel === 'undefined') return;
-  try {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = (event) => {
-      if (event.data && event.data.version) {
-        state.appVersion = String(event.data.version);
-        const el = $('app-version-display');
-        if (el) el.textContent = state.appVersion;
-      }
-    };
-    worker.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
-  } catch {
-    // Fallback to APP_VERSION constant
-  }
-}
-
 function waitForWorkerInstall(worker) {
   return new Promise((resolve) => {
     if (!worker) {
@@ -1851,10 +1839,6 @@ async function checkForUpdatesManually() {
 
 function attachRegistrationListeners(registration) {
   state.swRegistration = registration;
-
-  if (registration.active) {
-    queryActiveWorkerVersion(registration.active);
-  }
 
   if (registration.waiting && navigator.serviceWorker.controller) {
     showUpdateToast(registration.waiting);
