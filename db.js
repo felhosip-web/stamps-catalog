@@ -286,6 +286,12 @@ export function shouldShowBackupReminder(stampCount) {
   return false;
 }
 
+export const STAMP_ID_PATTERN = /^B\d+$/;
+
+export function isValidStampId(id) {
+  return STAMP_ID_PATTERN.test(String(id || '').trim());
+}
+
 export function parseIdSequence(id) {
   const match = /^B(\d+)$/i.exec(String(id || '').trim());
   return match ? parseInt(match[1], 10) : 0;
@@ -886,6 +892,15 @@ export async function importBatchInTransaction(items, options = {}) {
             const incomingUuid = item.record.uuid ? String(item.record.uuid).trim() : '';
             const incomingId = item.record.id ? String(item.record.id).trim() : '';
 
+            if (incomingId && !isValidStampId(incomingId)) {
+              abortWith(
+                new Error(
+                  `Érvénytelen bélyegazonosító az importban ("${incomingId}"). Elvárt formátum: B0001 (vagy hagyd üresen új azonosító generálásához).`
+                )
+              );
+              return;
+            }
+
             const matchedByUuid = incomingUuid ? byUuid.get(incomingUuid) : null;
             const matchedById = incomingId ? byId.get(incomingId) : null;
 
@@ -904,8 +919,19 @@ export async function importBatchInTransaction(items, options = {}) {
             } else if (matchedById) {
               id = matchedById.id;
             } else if (!id) {
-              maxNum += 1;
-              id = formatIdFromSequence(maxNum);
+              do {
+                maxNum += 1;
+                id = formatIdFromSequence(maxNum);
+              } while (byId.has(id));
+            }
+
+            if (!isValidStampId(id)) {
+              abortWith(
+                new Error(
+                  `Érvénytelen bélyegazonosító az importban ("${id}"). Elvárt formátum: B0001.`
+                )
+              );
+              return;
             }
 
             const existingById = byId.get(id);

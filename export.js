@@ -2,6 +2,7 @@ import {
   getAllImages,
   getAllStamps,
   importBatchInTransaction,
+  isValidStampId,
   parseIdSequence,
   recordExportSuccess
 } from './db.js';
@@ -147,14 +148,19 @@ export async function exportImagesZipBlob() {
   /** @type {Set<string>} */
   const lockedByActiveUuid = new Set();
 
+  const ZIP_SAFE_FILENAME_PATTERN = /^B\d+(?:_h)?\.jpg$/;
+
   // Pass 1: active images linked by stampUuid take strict priority
   for (const img of images) {
     if (!img || !img.blob || !img.stampUuid) continue;
-    const displayId = uuidToId.get(img.stampUuid);
-    if (!displayId) continue;
+    const rawDisplayId = uuidToId.get(img.stampUuid);
+    if (!rawDisplayId || !isValidStampId(rawDisplayId)) continue;
 
+    const displayId = String(rawDisplayId).trim();
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
     const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
+    if (!ZIP_SAFE_FILENAME_PATTERN.test(fileName)) continue;
+
     const buffer = await img.blob.arrayBuffer();
     files[fileName] = new Uint8Array(buffer);
     lockedByActiveUuid.add(fileName);
@@ -164,11 +170,13 @@ export async function exportImagesZipBlob() {
   for (const img of images) {
     if (!img || !img.blob) continue;
     if (img.stampUuid && uuidToId.has(img.stampUuid)) continue;
-    const displayId = img.stampId && validIds.has(img.stampId) ? img.stampId : null;
-    if (!displayId) continue;
+    const rawDisplayId = img.stampId && validIds.has(img.stampId) ? img.stampId : null;
+    if (!rawDisplayId || !isValidStampId(rawDisplayId)) continue;
 
+    const displayId = String(rawDisplayId).trim();
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
     const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
+    if (!ZIP_SAFE_FILENAME_PATTERN.test(fileName)) continue;
     if (lockedByActiveUuid.has(fileName) || files[fileName]) continue;
 
     const buffer = await img.blob.arrayBuffer();
@@ -338,6 +346,11 @@ export function csvToStampRecords(csvText) {
       rec[field] = row[c] !== undefined ? row[c].trim() : '';
     }
     if (!rec.megnevezes && !rec.id && !rec.sorozatNeve) continue;
+    if (rec.id && !isValidStampId(rec.id)) {
+      throw new Error(
+        `Érvénytelen bélyegazonosító a CSV ${i + 1}. sorában ("${rec.id}"). Elvárt formátum: B0001 (vagy hagyd üresen új azonosító generálásához).`
+      );
+    }
     records.push(rec);
   }
 
