@@ -1153,6 +1153,15 @@ function renderSettingsView() {
 
   $('app-version-display').textContent = state.appVersion;
 
+  const aboutVersionEl = $('about-version-display');
+  if (aboutVersionEl) {
+    aboutVersionEl.textContent = state.appVersion;
+  }
+  const aboutCopyrightEl = $('about-copyright');
+  if (aboutCopyrightEl) {
+    aboutCopyrightEl.textContent = `© ${new Date().getFullYear()} HES Projects by FePe`;
+  }
+
   const st = state.storageStatus;
   const mbUsed = st.usage ? (st.usage / (1024 * 1024)).toFixed(2) : '0.00';
   const persistLabel = st.persisted
