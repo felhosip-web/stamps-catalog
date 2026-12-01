@@ -642,35 +642,45 @@ function normalizeHeader(h) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-const HEADER_TO_FIELD = {
-  id: 'id',
-  uuid: 'uuid',
-  ev: 'ev',
-  year: 'ev',
-  megnevezes: 'megnevezes',
-  nev: 'megnevezes',
-  sorozatneve: 'sorozatNeve',
-  sorozat: 'sorozatNeve',
-  tipus: 'tipus',
-  allapot: 'allapot',
-  db: 'db',
-  darab: 'db',
-  katalogusszam: 'katalogusszam',
-  katalogus: 'katalogusszam',
-  blokksorszam: 'blokkSorszam',
-  hely: 'hely',
-  becsultertek: 'becsultErtek',
-  ertek: 'becsultErtek',
-  megjegyzes: 'megjegyzes',
-  letrehozva: 'letrehozva',
-  modositva: 'modositva'
-};
+const HEADER_TO_FIELD = Object.freeze(
+  Object.assign(Object.create(null), {
+    id: 'id',
+    uuid: 'uuid',
+    ev: 'ev',
+    year: 'ev',
+    megnevezes: 'megnevezes',
+    nev: 'megnevezes',
+    sorozatneve: 'sorozatNeve',
+    sorozat: 'sorozatNeve',
+    tipus: 'tipus',
+    allapot: 'allapot',
+    db: 'db',
+    darab: 'db',
+    katalogusszam: 'katalogusszam',
+    katalogus: 'katalogusszam',
+    blokksorszam: 'blokkSorszam',
+    hely: 'hely',
+    becsultertek: 'becsultErtek',
+    ertek: 'becsultErtek',
+    megjegyzes: 'megjegyzes',
+    letrehozva: 'letrehozva',
+    modositva: 'modositva'
+  })
+);
+
+function resolveHeaderField(col) {
+  const normalized = normalizeHeader(col);
+  if (!normalized || !Object.hasOwn(HEADER_TO_FIELD, normalized)) {
+    return null;
+  }
+  return HEADER_TO_FIELD[normalized] || null;
+}
 
 export function csvToStampRecords(csvText, options = {}) {
   const rows = parseCsvRows(csvText, options);
   if (rows.length < 2) return [];
 
-  const headerFields = rows[0].map((col) => HEADER_TO_FIELD[normalizeHeader(col)] || null);
+  const headerFields = rows[0].map((col) => resolveHeaderField(col));
   const records = [];
 
   for (let i = 1; i < rows.length; i++) {
