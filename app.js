@@ -16,7 +16,7 @@ import {
   saveStampWithImages,
   shouldShowBackupReminder
 } from './db.js';
-import { exportCollection, importCollection } from './export.js';
+import { exportCollection, importCollection, validateCsvFileSize } from './export.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -1276,6 +1276,13 @@ async function runImport() {
 
   if (!csvFile && !zipFile) {
     showToast('Válassz legalább egy CSV vagy egy ZIP fájlt!');
+    return;
+  }
+
+  try {
+    validateCsvFileSize(csvFile);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'A CSV fájl túl nagy.');
     return;
   }
 

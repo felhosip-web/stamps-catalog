@@ -508,7 +508,7 @@ test('SEC2-06: Rejects slash-injected ID "B123/evil"', async () => {
 test('SEC2-07: Rejects HTML/JavaScript payload IDs such as "<script>alert(1)</script>"', async () => {
   await clearDbState();
   for (const payload of ['<script>alert(1)</script>', 'javascript:alert(1)', 'B0001" onclick="alert(1)', 'b0001']) {
-    const badCsv = `id;uuid;megnevezes\r\n${payload};u-xss;XSS próba`;
+    const badCsv = `id;uuid;megnevezes\r\n${exportMod.escapeCsvCell(payload)};u-xss;XSS próba`;
     await assert.rejects(() => exportMod.importCollection({ csvFile: makeCsvFile(badCsv) }), /Érvénytelen bélyegazonosító/);
     await assert.rejects(
       () => dbMod.importBatchInTransaction([{ record: { id: payload, uuid: 'u-xss', megnevezes: 'XSS próba' } }]),
