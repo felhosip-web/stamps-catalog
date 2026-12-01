@@ -269,6 +269,126 @@ export function createTerminableZipDecoders(fflate) {
 }
 
 /**
+ * Ellenőrzi, hogy a normalizált útvonal macOS metaadat-bejegyzésre mutat-e
+ * (__MACOSX könyvtár/fájlok, AppleDouble ._* erőforrás-ágak, .DS_Store, .AppleDouble).
+ * @param {string[]} segments
+ * @param {string} baseName
+ * @returns {boolean}
+ */
+export function isMacOsMetadataEntry(segments, baseName) {
+  if (segments.some((seg) => seg.toUpperCase() === '__MACOSX' || seg === '.AppleDouble')) {
+    return true;
+  }
+  if (baseName.startsWith('._')) {
+    return true;
+  }
+  if (baseName.toLowerCase() === '.ds_store') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Platformfüggetlen ZIP-bejegyzés útvonal-normalizálás és biztonsági ellenőrzés.
+ * Mind a "/" (Unix), mind a "\" (Windows) elválasztót kezeli, és elutasítja a veszélyes
+ * vagy kétértelmű útvonalakat (.., ., üres komponens, abszolút /, meghajtóbetű C:, UNC \\).
+ *
+ * @param {string} rawName
+ * @returns {{
+ *   valid: true,
+ *   isDirectory: boolean,
+ *   segments: string[],
+ *   normalizedPath: string,
+ *   baseName: string,
+ *   isMetadata: boolean
+ * } | {
+ *   valid: false,
+ *   error: string
+ * }}
+ */
+export function normalizeZipEntryPath(rawName) {
+  const rawPath = String(rawName || '');
+  if (!rawPath) {
+    return {
+      valid: false,
+      error: 'A ZIP archívum üres fájlnévvel rendelkező bejegyzést tartalmaz.'
+    };
+  }
+
+  if (/[\u0000-\u001F\u007F]/.test(rawPath)) {
+    return {
+      valid: false,
+      error: 'A ZIP archívum tiltott vezérlőkaraktert tartalmazó útvonalat tartalmaz.'
+    };
+  }
+
+  if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) {
+    return {
+      valid: false,
+      error: `A ZIP archívum nem engedélyezett UNC hálózati útvonalat tartalmaz ("${rawPath}").`
+    };
+  }
+
+  if (rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+    return {
+      valid: false,
+      error: `A ZIP archívum nem engedélyezett abszolút útvonalat tartalmaz ("${rawPath}").`
+    };
+  }
+
+  if (/^[A-Za-z]:/.test(rawPath)) {
+    return {
+      valid: false,
+      error: `A ZIP archívum nem engedélyezett meghajtóbetűs útvonalat tartalmaz ("${rawPath}").`
+    };
+  }
+
+  const isDirectory = rawPath.endsWith('/') || rawPath.endsWith('\\');
+  const trimmed = isDirectory ? rawPath.slice(0, -1) : rawPath;
+  if (!trimmed) {
+    return {
+      valid: false,
+      error: `A ZIP archívum érvénytelen gyökérútvonalat tartalmaz ("${rawPath}").`
+    };
+  }
+
+  const segments = trimmed.split(/[\\/]/);
+  for (const seg of segments) {
+    if (!seg) {
+      return {
+        valid: false,
+        error: `A ZIP archívum üres útvonalkomponenst tartalmaz ("${rawPath}").`
+      };
+    }
+    if (seg === '.' || seg === '..') {
+      return {
+        valid: false,
+        error: `A ZIP archívum tiltott relatív útvonalkomponenst ("${seg}") tartalmaz ("${rawPath}").`
+      };
+    }
+    if (/^[A-Za-z]:/.test(seg)) {
+      return {
+        valid: false,
+        error: `A ZIP archívum nem engedélyezett meghajtóbetűs útvonalat tartalmaz ("${rawPath}").`
+      };
+    }
+  }
+
+  const baseName = segments[segments.length - 1];
+  const normalizedPath = segments.join('/');
+  const isMetadata = isMacOsMetadataEntry(segments, baseName);
+
+  return {
+    valid: true,
+    isDirectory,
+    segments,
+    normalizedPath,
+    baseName,
+    isMetadata
+  };
+}
+
+/**
  * Teljes streaming ZIP-feldolgozás és korlát-ellenőrzés a Worker-szálon belül.
  * @param {{
  *   zipFile?: Blob | null,
@@ -297,6 +417,7 @@ export async function runZipExtraction({
     compressedBytesFed: 0,
     entriesSeen: 0,
     entriesCompleted: 0,
+    metadataEntriesSkipped: 0,
     uncompressedBytesProcessed: 0,
     uncompressedBytesObserved: 0,
     maxChunkUncompressedBytes: 0,
@@ -307,6 +428,10 @@ export async function runZipExtraction({
 
   /** @type {Map<string, { frontBlob?: Blob, backBlob?: Blob }>} */
   const imageMap = new Map();
+  /** @type {Set<string>} */
+  const seenNormalizedPaths = new Set();
+  /** @type {Map<string, string>} */
+  const seenImageSlots = new Map();
   let csvFromZip = '';
   let csvFound = false;
   let totalUncompressedBytes = 0;
@@ -353,11 +478,97 @@ export async function runZipExtraction({
         return;
       }
 
-      const rawPath = String(file.name || '');
-      if (!rawPath || rawPath.endsWith('/')) return;
+      const pathInfo = normalizeZipEntryPath(String(file.name || ''));
+      if (!pathInfo.valid) {
+        abortExtraction(new Error(pathInfo.error));
+        return;
+      }
 
-      const baseName = rawPath.split('/').pop() || rawPath;
-      if (!baseName || baseName.startsWith('._')) return;
+      if (pathInfo.isDirectory) {
+        if (pathInfo.isMetadata) {
+          stats.metadataEntriesSkipped += 1;
+        }
+        return;
+      }
+
+      const { baseName, normalizedPath, isMetadata } = pathInfo;
+
+      // macOS metaadat-bejegyzések (__MACOSX, ._*, .DS_Store):
+      // Nem kerülnek az imageMap-be vagy CSV-be, de a kibontott méretüket pufferelés nélkül mérjük a DoS-korlátokhoz.
+      if (isMetadata) {
+        stats.metadataEntriesSkipped += 1;
+        if (file.compression !== 0 && file.compression !== 8) {
+          abortExtraction(
+            new Error(`A ZIP egyik metaadat-bejegyzése ("${normalizedPath}") nem támogatott tömörítési módot használ.`)
+          );
+          return;
+        }
+        let metaBytes = 0;
+        const terminateMeta = () => {
+          file.ondata = () => {};
+          try {
+            if (typeof file.terminate === 'function') {
+              file.terminate();
+              stats.decoderTerminations += 1;
+            }
+          } catch {
+            // ignore
+          }
+        };
+        activeTerminators.add(terminateMeta);
+
+        file.ondata = (err, chunk, final) => {
+          if (abortError) return;
+          if (err) {
+            abortExtraction(
+              new Error(`A ZIP archívum egyik bejegyzése ("${normalizedPath}") sérült vagy hibásan tömörített.`)
+            );
+            return;
+          }
+          if (chunk && chunk.length > 0) {
+            stats.uncompressedBytesObserved += chunk.length;
+            if (chunk.length > stats.maxChunkUncompressedBytes) {
+              stats.maxChunkUncompressedBytes = chunk.length;
+            }
+            const nextEntryBytes = metaBytes + chunk.length;
+            const nextTotalBytes = totalUncompressedBytes + chunk.length;
+            if (nextEntryBytes > ZIP_WORKER_LIMITS.MAX_ENTRY_BYTES) {
+              abortExtraction(
+                new Error(
+                  `A ZIP archívumban található fájl ("${normalizedPath}") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_WORKER_LIMITS.MAX_ENTRY_BYTES)} MB korlátot.`
+                )
+              );
+              return;
+            }
+            if (nextTotalBytes > ZIP_WORKER_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+              abortExtraction(
+                new Error(
+                  `A ZIP archívum kibontott adatai meghaladják a megengedett ${formatLimitMiB(ZIP_WORKER_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES)} MB összméretet.`
+                )
+              );
+              return;
+            }
+            metaBytes = nextEntryBytes;
+            totalUncompressedBytes = nextTotalBytes;
+            stats.uncompressedBytesProcessed = totalUncompressedBytes;
+          }
+          if (final) {
+            activeTerminators.delete(terminateMeta);
+            stats.entriesCompleted += 1;
+          }
+        };
+
+        file.start();
+        return;
+      }
+
+      if (seenNormalizedPaths.has(normalizedPath)) {
+        abortExtraction(
+          new Error(`Duplikált normalizált fájlnév a ZIP archívumban: "${normalizedPath}".`)
+        );
+        return;
+      }
+      seenNormalizedPaths.add(normalizedPath);
 
       const isCsv = !hasExternalCsv && !csvFound && baseName.toLowerCase().endsWith('.csv');
       const imgMatch = !isCsv ? /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|gif|webp)$/i.exec(baseName) : null;
@@ -370,6 +581,28 @@ export async function runZipExtraction({
           );
         }
         return;
+      }
+
+      if (imgMatch) {
+        const candidateKey = imgMatch[1].trim();
+        if (!candidateKey) {
+          abortExtraction(
+            new Error(`Érvénytelen bélyegkép-fájlnév a ZIP archívumban ("${normalizedPath}").`)
+          );
+          return;
+        }
+        const isBackSlot = Boolean(imgMatch[2]);
+        const slotKey = `${candidateKey}:${isBackSlot ? 'back' : 'front'}`;
+        const existingPath = seenImageSlots.get(slotKey);
+        if (existingPath) {
+          abortExtraction(
+            new Error(
+              `Fájlnév- vagy képslot-ütközés a ZIP archívumban: "${normalizedPath}" és "${existingPath}" ugyanarra a bélyegoldalra (${candidateKey}, ${isBackSlot ? 'hátoldal' : 'előoldal'}) mutat.`
+            )
+          );
+          return;
+        }
+        seenImageSlots.set(slotKey, normalizedPath);
       }
 
       if (file.compression !== 0 && file.compression !== 8) {
@@ -525,8 +758,16 @@ export async function runZipExtraction({
 
             const current = imageMap.get(stampId) || {};
             if (isBack) {
+              if (current.backBlob) {
+                abortExtraction(new Error(`Ütköző hátoldali kép a ZIP archívumban ("${stampId}").`));
+                return;
+              }
               current.backBlob = blob;
             } else {
+              if (current.frontBlob) {
+                abortExtraction(new Error(`Ütköző előoldali kép a ZIP archívumban ("${stampId}").`));
+                return;
+              }
               current.frontBlob = blob;
             }
             imageMap.set(stampId, current);
