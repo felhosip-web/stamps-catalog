@@ -308,6 +308,9 @@ function createIdbHarness() {
           store.records.clear();
         }
       }
+    },
+    getRawDatabase() {
+      return databases.values().next().value;
     }
   };
 }
@@ -800,6 +803,368 @@ test('SEC2-004-15: Preserves existing stamps and images intact on failed import 
   assert.deepEqual(new Uint8Array(await p1.front.blob.arrayBuffer()), existingFront);
   assert.deepEqual(new Uint8Array(await p1.back.blob.arrayBuffer()), existingBack);
   assert.deepEqual(new Uint8Array(await p2.front.blob.arrayBuffer()), existingSecond);
+});
+
+// 16–20. Single-format export -> import round-trips (JPEG, PNG, GIF87a, GIF89a, WebP) with exact filenames and byte equality
+const ROUNDTRIP_SINGLE_FORMATS = [
+  {
+    id: 'SEC2-004-16',
+    label: 'JPEG',
+    ext: 'jpg',
+    mime: 'image/jpeg',
+    makeFront: () => makeJpegPayload([0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x11]),
+    makeBack: () => makeJpegPayload([0xe1, 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0x00, 0x02, 0x22])
+  },
+  {
+    id: 'SEC2-004-17',
+    label: 'PNG',
+    ext: 'png',
+    mime: 'image/png',
+    makeFront: () => makePngPayload([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0xaa, 0xbb]),
+    makeBack: () => makePngPayload([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0xcc, 0xdd])
+  },
+  {
+    id: 'SEC2-004-18',
+    label: 'GIF87a',
+    ext: 'gif',
+    mime: 'image/gif',
+    makeFront: () => makeGif87aPayload([0x10, 0x00, 0x10, 0x00, 0x80, 0x01, 0x3b]),
+    makeBack: () => makeGif87aPayload([0x20, 0x00, 0x20, 0x00, 0x80, 0x02, 0x3b])
+  },
+  {
+    id: 'SEC2-004-19',
+    label: 'GIF89a',
+    ext: 'gif',
+    mime: 'image/gif',
+    makeFront: () => makeGif89aPayload([0x12, 0x00, 0x12, 0x00, 0x91, 0x03, 0x3b]),
+    makeBack: () => makeGif89aPayload([0x24, 0x00, 0x24, 0x00, 0x91, 0x04, 0x3b])
+  },
+  {
+    id: 'SEC2-004-20',
+    label: 'WebP',
+    ext: 'webp',
+    mime: 'image/webp',
+    makeFront: () => makeWebpPayload([0x56, 0x50, 0x38, 0x4c, 0x08, 0x00, 0x00, 0x00, 0x2f, 0x01]),
+    makeBack: () => makeWebpPayload([0x56, 0x50, 0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x02])
+  }
+];
+
+for (const fmt of ROUNDTRIP_SINGLE_FORMATS) {
+  test(`${fmt.id}: Export -> ZIP import round-trip preserves ${fmt.label} extension (.${fmt.ext}), MIME, and exact bytes`, async () => {
+    await clearDbState();
+    const frontBytes = fmt.makeFront();
+    const backBytes = fmt.makeBack();
+
+    await seedStamp(
+      { id: 'B0001', uuid: `u-${fmt.id}`, megnevezes: `${fmt.label} teszt` },
+      new Blob([frontBytes], { type: fmt.mime }),
+      new Blob([backBytes], { type: fmt.mime })
+    );
+
+    const csvRes = await exportMod.exportCsvBlob();
+    const zipRes = await exportMod.exportImagesZipBlob();
+    assert.equal(zipRes.count, 2);
+    assert.ok(zipRes.blob);
+
+    const exportedEntries = fflate.unzipSync(new Uint8Array(await zipRes.blob.arrayBuffer()));
+    const expectedFrontName = `B0001.${fmt.ext}`;
+    const expectedBackName = `B0001_h.${fmt.ext}`;
+    assert.deepEqual(Object.keys(exportedEntries).sort(), [expectedFrontName, expectedBackName].sort());
+    assert.deepEqual(exportedEntries[expectedFrontName], frontBytes);
+    assert.deepEqual(exportedEntries[expectedBackName], backBytes);
+
+    const csvText = await csvRes.blob.text();
+    await clearDbState();
+
+    const { result } = await importViaWorkerAndTrack({
+      csvFile: makeCsvFile(csvText),
+      zipFile: /** @type {any} */ (zipRes.blob),
+      replaceAll: true
+    });
+    assert.equal(result.importedCount, 1);
+    assert.equal(result.imageCount, 2);
+
+    const restored = await dbMod.getImagesForStamp(`u-${fmt.id}`, 'B0001');
+    assert.equal(restored.front?.blob.type, fmt.mime);
+    assert.equal(restored.back?.blob.type, fmt.mime);
+    assert.deepEqual(new Uint8Array(await restored.front.blob.arrayBuffer()), frontBytes);
+    assert.deepEqual(new Uint8Array(await restored.back.blob.arrayBuffer()), backBytes);
+  });
+}
+
+// 21. Single stamp with front and back in DIFFERENT formats (e.g. JPEG front + PNG back, and WebP front + GIF89a back)
+test('SEC2-004-21: Export -> import preserves different formats on front and back of the same stamp', async () => {
+  await clearDbState();
+  const frontJpg = makeJpegPayload([0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x77]);
+  const backPng = makePngPayload([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x88]);
+  const frontWebp = makeWebpPayload([0x56, 0x50, 0x38, 0x20, 0x04, 0x00, 0x00, 0x00, 0x55]);
+  const backGif = makeGif89aPayload([0x05, 0x00, 0x05, 0x00, 0x80, 0x99, 0x3b]);
+
+  await seedStamp(
+    { id: 'B0001', uuid: 'u-mix-1', megnevezes: 'JPEG elöl + PNG hátul' },
+    new Blob([frontJpg], { type: 'image/jpeg' }),
+    new Blob([backPng], { type: 'image/png' })
+  );
+  await seedStamp(
+    { id: 'B0002', uuid: 'u-mix-2', megnevezes: 'WebP elöl + GIF hátul' },
+    new Blob([frontWebp], { type: 'image/webp' }),
+    new Blob([backGif], { type: 'image/gif' })
+  );
+
+  const csvRes = await exportMod.exportCsvBlob();
+  const zipRes = await exportMod.exportImagesZipBlob();
+  assert.equal(zipRes.count, 4);
+
+  const entries = fflate.unzipSync(new Uint8Array(await zipRes.blob.arrayBuffer()));
+  assert.deepEqual(Object.keys(entries).sort(), ['B0001.jpg', 'B0001_h.png', 'B0002.webp', 'B0002_h.gif']);
+
+  const csvText = await csvRes.blob.text();
+  await clearDbState();
+
+  const { result } = await importViaWorkerAndTrack({
+    csvFile: makeCsvFile(csvText),
+    zipFile: /** @type {any} */ (zipRes.blob),
+    replaceAll: true
+  });
+  assert.equal(result.importedCount, 2);
+  assert.equal(result.imageCount, 4);
+
+  const p1 = await dbMod.getImagesForStamp('u-mix-1', 'B0001');
+  const p2 = await dbMod.getImagesForStamp('u-mix-2', 'B0002');
+  assert.equal(p1.front?.blob.type, 'image/jpeg');
+  assert.equal(p1.back?.blob.type, 'image/png');
+  assert.equal(p2.front?.blob.type, 'image/webp');
+  assert.equal(p2.back?.blob.type, 'image/gif');
+  assert.deepEqual(new Uint8Array(await p1.front.blob.arrayBuffer()), frontJpg);
+  assert.deepEqual(new Uint8Array(await p1.back.blob.arrayBuffer()), backPng);
+  assert.deepEqual(new Uint8Array(await p2.front.blob.arrayBuffer()), frontWebp);
+  assert.deepEqual(new Uint8Array(await p2.back.blob.arrayBuffer()), backGif);
+});
+
+// 22. Multiple stamps across all supported formats in one collection export -> import round-trip
+test('SEC2-004-22: Multiple stamps with mixed JPEG/PNG/GIF/WebP formats export with matching filenames and re-import byte-identically', async () => {
+  await clearDbState();
+  const b1 = makeJpegPayload([0xe0, 0x01, 0x02, 0x03]);
+  const b2 = makePngPayload([0x11, 0x22, 0x33, 0x44]);
+  const b3 = makeGif87aPayload([0x08, 0x00, 0x08, 0x00, 0x00, 0x3b]);
+  const b4 = makeWebpPayload([0x56, 0x50, 0x38, 0x20, 0x0c, 0x00, 0x00, 0x00]);
+
+  await seedStamp({ id: 'B0001', uuid: 'u-1', megnevezes: 'Egy' }, new Blob([b1], { type: 'image/jpeg' }), null);
+  await seedStamp({ id: 'B0002', uuid: 'u-2', megnevezes: 'Kettő' }, new Blob([b2], { type: 'image/png' }), null);
+  await seedStamp({ id: 'B0003', uuid: 'u-3', megnevezes: 'Három' }, new Blob([b3], { type: 'image/gif' }), null);
+  await seedStamp({ id: 'B0004', uuid: 'u-4', megnevezes: 'Négy' }, new Blob([b4], { type: 'image/webp' }), null);
+
+  const csvRes = await exportMod.exportCsvBlob();
+  const zipRes = await exportMod.exportImagesZipBlob();
+  assert.equal(zipRes.count, 4);
+
+  const entries = fflate.unzipSync(new Uint8Array(await zipRes.blob.arrayBuffer()));
+  assert.deepEqual(Object.keys(entries).sort(), ['B0001.jpg', 'B0002.png', 'B0003.gif', 'B0004.webp']);
+  for (const name of Object.keys(entries)) {
+    assert.match(name, exportMod.ZIP_SAFE_FILENAME_PATTERN);
+  }
+
+  const csvText = await csvRes.blob.text();
+  await clearDbState();
+
+  const { result } = await importViaWorkerAndTrack({
+    csvFile: makeCsvFile(csvText),
+    zipFile: /** @type {any} */ (zipRes.blob),
+    replaceAll: true
+  });
+  assert.equal(result.importedCount, 4);
+  assert.equal(result.imageCount, 4);
+
+  assert.deepEqual(new Uint8Array(await (await dbMod.getImagesForStamp('u-1', 'B0001')).front.blob.arrayBuffer()), b1);
+  assert.deepEqual(new Uint8Array(await (await dbMod.getImagesForStamp('u-2', 'B0002')).front.blob.arrayBuffer()), b2);
+  assert.deepEqual(new Uint8Array(await (await dbMod.getImagesForStamp('u-3', 'B0003')).front.blob.arrayBuffer()), b3);
+  assert.deepEqual(new Uint8Array(await (await dbMod.getImagesForStamp('u-4', 'B0004')).front.blob.arrayBuffer()), b4);
+});
+
+// 23. UUID-priority & ID-fallback pairing + cross-extension orphan protection
+test('SEC2-004-23: UUID-priority pairing and slot-level orphan protection block stale .jpg orphan when active stamp owns .png', async () => {
+  await clearDbState();
+  const activePng = makePngPayload([0xde, 0xad, 0xbe, 0xef]);
+  const legacyWebp = makeWebpPayload([0x56, 0x50, 0x38, 0x20, 0x11, 0x22, 0x33, 0x44]);
+
+  await seedStamp(
+    { id: 'B0001', uuid: 'u-active-png', megnevezes: 'Aktív PNG' },
+    new Blob([activePng], { type: 'image/png' }),
+    null
+  );
+  await seedStamp({ id: 'B0002', uuid: 'u-id-fallback', megnevezes: 'ID fallback bélyeg' }, null, null);
+
+  // Inject:
+  // 1) Stale dead-uuid JPEG claiming stampId=B0001 (must NOT overwrite or co-export alongside active B0001.png!)
+  // 2) Legacy unowned WebP linked only by stampId=B0002 (must export via Pass 2 fallback as B0002.webp)
+  const rawDb = idbHarness.getRawDatabase();
+  rawDb.stores.get('images').records.set('stale-orphan_front', {
+    id: 'stale-orphan_front',
+    stampUuid: 'dead-uuid-xyz',
+    stampId: 'B0001',
+    side: 'front',
+    blob: new Blob([makeJpegPayload([0xe0, 0x99, 0x99])], { type: 'image/jpeg' }),
+    mimeType: 'image/jpeg'
+  });
+  rawDb.stores.get('images').records.set('B0002_front', {
+    id: 'B0002_front',
+    stampUuid: '',
+    stampId: 'B0002',
+    side: 'front',
+    blob: new Blob([legacyWebp], { type: 'image/webp' }),
+    mimeType: 'image/webp'
+  });
+
+  const zipRes = await exportMod.exportImagesZipBlob();
+  assert.equal(zipRes.count, 2);
+  const entries = fflate.unzipSync(new Uint8Array(await zipRes.blob.arrayBuffer()));
+  assert.deepEqual(Object.keys(entries).sort(), ['B0001.png', 'B0002.webp']);
+  assert.deepEqual(entries['B0001.png'], activePng);
+  assert.deepEqual(entries['B0002.webp'], legacyWebp);
+
+  // Re-import into existing DB via ZIP-only (ID-based pairing to existing B0001 / B0002) preserving UUIDs
+  const updatedPng = makePngPayload([0xfe, 0xed, 0xfa, 0xce]);
+  const reimportZip = makeZipBlob({ 'B0001.png': updatedPng });
+  await importViaWorkerAndTrack({ zipFile: /** @type {any} */ (reimportZip) });
+  const pair1 = await dbMod.getImagesForStamp('u-active-png', 'B0001');
+  assert.equal(pair1.front?.blob.type, 'image/png');
+  assert.deepEqual(new Uint8Array(await pair1.front.blob.arrayBuffer()), updatedPng);
+});
+
+// 24. Legacy records with missing, unsupported, or contradictory MIME types are handled safely
+test('SEC2-004-24: Safely handles legacy missing-MIME Blobs by magic bytes and skips unsupported/corrupt/contradictory records', async () => {
+  await clearDbState();
+  const legacyPngBytes = makePngPayload([0x41, 0x42, 0x43, 0x44]);
+  const legacyGifBytes = makeGif89aPayload([0x07, 0x00, 0x07, 0x00, 0x00, 0x3b]);
+
+  await seedStamp({ id: 'B0001', uuid: 'u-leg-png', megnevezes: 'Hiányzó Blob MIME + régi JPEG fallback' }, null, null);
+  await seedStamp({ id: 'B0002', uuid: 'u-leg-gif', megnevezes: 'Teljesen hiányzó MIME GIF' }, null, null);
+  await seedStamp({ id: 'B0003', uuid: 'u-unknown', megnevezes: 'Ismeretlen bináris MIME nélkül' }, null, null);
+  await seedStamp({ id: 'B0004', uuid: 'u-bmp', megnevezes: 'Nem támogatott BMP MIME' }, null, null);
+  await seedStamp({ id: 'B0005', uuid: 'u-mismatch', megnevezes: 'Ellentmondó MIME és tartalom' }, null, null);
+
+  const rawDb = idbHarness.getRawDatabase();
+  // 1) Legacy PNG Blob saved with empty blob.type and old db.js fallback mimeType='image/jpeg' -> MUST export as .png (not .jpg!)
+  rawDb.stores.get('images').records.set('u-leg-png_front', {
+    id: 'u-leg-png_front',
+    stampUuid: 'u-leg-png',
+    stampId: 'B0001',
+    side: 'front',
+    blob: new Blob([legacyPngBytes], { type: '' }),
+    mimeType: 'image/jpeg'
+  });
+  // 2) Legacy GIF Blob with empty blob.type and empty mimeType -> MUST export as .gif
+  rawDb.stores.get('images').records.set('u-leg-gif_front', {
+    id: 'u-leg-gif_front',
+    stampUuid: 'u-leg-gif',
+    stampId: 'B0002',
+    side: 'front',
+    blob: new Blob([legacyGifBytes]),
+    mimeType: ''
+  });
+  // 3) Unknown text/binary payload with missing blob.type (even if mimeType says image/jpeg) -> MUST be skipped, NEVER defaulted to .jpg
+  rawDb.stores.get('images').records.set('u-unknown_front', {
+    id: 'u-unknown_front',
+    stampUuid: 'u-unknown',
+    stampId: 'B0003',
+    side: 'front',
+    blob: new Blob([new TextEncoder().encode('UNKNOWN-LEGACY-BYTES')], { type: '' }),
+    mimeType: 'image/jpeg'
+  });
+  // 4) Unsupported MIME type (image/bmp) -> MUST be skipped
+  rawDb.stores.get('images').records.set('u-bmp_front', {
+    id: 'u-bmp_front',
+    stampUuid: 'u-bmp',
+    stampId: 'B0004',
+    side: 'front',
+    blob: new Blob([new Uint8Array([0x42, 0x4d, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00])], {
+      type: 'image/bmp'
+    }),
+    mimeType: 'image/bmp'
+  });
+  // 5) Contradictory Blob MIME (image/jpeg) with PNG binary content -> MUST be skipped, never written as .jpg
+  rawDb.stores.get('images').records.set('u-mismatch_front', {
+    id: 'u-mismatch_front',
+    stampUuid: 'u-mismatch',
+    stampId: 'B0005',
+    side: 'front',
+    blob: new Blob([makePngPayload()], { type: 'image/jpeg' }),
+    mimeType: 'image/jpeg'
+  });
+
+  const zipRes = await exportMod.exportImagesZipBlob();
+  assert.equal(zipRes.count, 2);
+  assert.ok(zipRes.blob);
+
+  const entries = fflate.unzipSync(new Uint8Array(await zipRes.blob.arrayBuffer()));
+  assert.deepEqual(Object.keys(entries).sort(), ['B0001.png', 'B0002.gif']);
+  assert.deepEqual(entries['B0001.png'], legacyPngBytes);
+  assert.deepEqual(entries['B0002.gif'], legacyGifBytes);
+
+  // Verify the exported ZIP re-imports cleanly under strict Worker magic-byte validation
+  const csvRes = await exportMod.exportCsvBlob();
+  const csvText = await csvRes.blob.text();
+  await clearDbState();
+  const { result } = await importViaWorkerAndTrack({
+    csvFile: makeCsvFile(csvText),
+    zipFile: /** @type {any} */ (zipRes.blob),
+    replaceAll: true
+  });
+  assert.equal(result.imageCount, 2);
+  assert.equal((await dbMod.getImagesForStamp('u-leg-png', 'B0001')).front?.blob.type, 'image/png');
+  assert.equal((await dbMod.getImagesForStamp('u-leg-gif', 'B0002')).front?.blob.type, 'image/gif');
+});
+
+// 25. Export rejects unsafe stamp IDs / keeps strict allowlist (.jpg, .png, .gif, .webp only)
+test('SEC2-004-25: Export filename allowlist accepts only B<num>[_h].(jpg|png|gif|webp) and skips unsafe IDs', async () => {
+  await clearDbState();
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B0001.jpg'), true);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B0001_h.png'), true);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B42.gif'), true);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B42_h.webp'), true);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('../B0001.png'), false);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B0001.svg'), false);
+  assert.equal(exportMod.ZIP_SAFE_FILENAME_PATTERN.test('B0001.bmp'), false);
+
+  const rawDb = idbHarness.getRawDatabase();
+  rawDb.stores.get('stamps').records.set('../evil', { id: '../evil', uuid: 'u-evil', megnevezes: 'Rossz' });
+  rawDb.stores.get('images').records.set('u-evil_front', {
+    id: 'u-evil_front',
+    stampUuid: 'u-evil',
+    stampId: '../evil',
+    side: 'front',
+    blob: new Blob([makePngPayload()], { type: 'image/png' }),
+    mimeType: 'image/png'
+  });
+
+  const zipRes = await exportMod.exportImagesZipBlob();
+  assert.equal(zipRes.blob, null);
+  assert.equal(zipRes.count, 0);
+});
+
+// 26. Tampered/invalid magic bytes on import still rejected after export compatibility update
+test('SEC2-004-26: Worker magic-byte validation still rejects tampered PNG/WebP entries even alongside valid exported images', async () => {
+  await clearDbState();
+  await seedStamp(
+    { id: 'B0001', uuid: 'u-keep', megnevezes: 'Védett PNG' },
+    new Blob([makePngPayload()], { type: 'image/png' }),
+    null
+  );
+
+  const tamperedZip = makeZipBlob({
+    'backup.csv': new TextEncoder().encode('id;uuid;megnevezes\r\nB0001;u-keep;Módosított\r\nB0002;u-bad;Rossz'),
+    'B0001.png': makePngPayload([0x99]),
+    'B0002.png': new TextEncoder().encode('FAKE-PNG-NOT-VALID-MAGIC')
+  });
+
+  await expectWorkerImportFailure(
+    { zipFile: /** @type {any} */ (tamperedZip), replaceAll: true },
+    /nem érvényes|magic byte/i
+  );
+
+  const stamps = await dbMod.getAllStamps();
+  assert.equal(stamps.length, 1);
+  assert.equal(stamps[0].megnevezes, 'Védett PNG');
 });
 
 let passed = 0;

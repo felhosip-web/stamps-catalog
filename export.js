@@ -135,8 +135,140 @@ export async function exportCsvBlob() {
   return { blob, count: stamps.length };
 }
 
+const EXPORT_IMAGE_MAGIC_BYTES = 12;
+
+export const EXPORT_MIME_TO_EXTENSION = Object.freeze({
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp'
+});
+
+export const ZIP_SAFE_FILENAME_PATTERN = /^B\d+(?:_h)?\.(?:jpg|png|gif|webp)$/;
+
 /**
- * Generates the ZIP Blob containing images named {id}.jpg (and {id}_h.jpg if back side is present).
+ * Bináris magic byte fejléc alapján felismeri a támogatott képformátum MIME-típusát
+ * (JPEG, PNG, GIF87a/89a, WebP). Ismeretlen vagy sérült fejléc esetén null-t ad vissza.
+ * @param {Uint8Array} bytes
+ * @returns {'image/jpeg'|'image/png'|'image/gif'|'image/webp'|null}
+ */
+export function detectExportImageMime(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+
+  // JPEG: FF D8 FF
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  // GIF87a / GIF89a: 47 49 46 38 (37|39) 61
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  return null;
+}
+
+/**
+ * Biztonságosan meghatározza az exportálandó kép kiterjesztését és nyers bájtjait.
+ * - Támogatott MIME-k: image/jpeg (.jpg), image/png (.png), image/gif (.gif), image/webp (.webp).
+ * - Nem konvertálja át a kép bináris tartalmát (bájtról bájtra megőrzi).
+ * - Régi rekordoknál, ahol a Blob MIME-típusa hiányzik, a bináris magic byte fejléc alapján
+ *   határozza meg a formátumot; ismeretlen tartalmat nem állít be automatikusan JPEG-nek.
+ * - Ha a Blob MIME-típusa nem támogatott vagy ellentmond a tényleges tartalomnak, biztonságosan kihagyja (null).
+ * @param {any} img
+ * @returns {Promise<{ extension: string, mime: string, bytes: Uint8Array } | null>}
+ */
+export async function resolveExportImageEntry(img) {
+  if (!img || !img.blob || typeof img.blob.arrayBuffer !== 'function') return null;
+
+  const blob = img.blob;
+  const blobMime = String(blob.type || '').trim().toLowerCase();
+  const recordMime = String(img.mimeType || '').trim().toLowerCase();
+
+  if (blobMime && !Object.hasOwn(EXPORT_MIME_TO_EXTENSION, blobMime)) {
+    return null;
+  }
+  if (!blobMime && recordMime && !Object.hasOwn(EXPORT_MIME_TO_EXTENSION, recordMime)) {
+    return null;
+  }
+
+  /** @type {Uint8Array | null} */
+  let headerBytes = null;
+  /** @type {Uint8Array | null} */
+  let fullBytes = null;
+
+  if (typeof blob.slice === 'function') {
+    const headerBuf = await blob.slice(0, EXPORT_IMAGE_MAGIC_BYTES).arrayBuffer();
+    headerBytes = new Uint8Array(headerBuf);
+  } else {
+    const fullBuf = await blob.arrayBuffer();
+    fullBytes = new Uint8Array(fullBuf);
+    headerBytes = fullBytes.subarray(0, Math.min(EXPORT_IMAGE_MAGIC_BYTES, fullBytes.length));
+  }
+
+  const detectedMime = detectExportImageMime(headerBytes);
+  if (!detectedMime) {
+    return null;
+  }
+
+  if (blobMime && blobMime !== detectedMime) {
+    return null;
+  }
+
+  const extension = EXPORT_MIME_TO_EXTENSION[detectedMime];
+  if (!extension) {
+    return null;
+  }
+
+  if (!fullBytes) {
+    const fullBuf = await blob.arrayBuffer();
+    fullBytes = new Uint8Array(fullBuf);
+  }
+
+  return { extension, mime: detectedMime, bytes: fullBytes };
+}
+
+/**
+ * Generates the ZIP Blob containing images named {id}.{ext} (and {id}_h.{ext} if back side is present),
+ * preserving the original image format (.jpg, .png, .gif, .webp) without re-encoding.
  */
 export async function exportImagesZipBlob() {
   const images = await getAllImages();
@@ -160,10 +292,10 @@ export async function exportImagesZipBlob() {
   const files = {};
   /** @type {Set<string>} */
   const lockedByActiveUuid = new Set();
+  /** @type {Set<string>} */
+  const exportedSlots = new Set();
 
-  const ZIP_SAFE_FILENAME_PATTERN = /^B\d+(?:_h)?\.jpg$/;
-
-  // Pass 1: active images linked by stampUuid take strict priority
+  // Pass 1: active images linked by stampUuid take strict priority (locked by stamp slot regardless of extension)
   for (const img of images) {
     if (!img || !img.blob || !img.stampUuid) continue;
     const rawDisplayId = uuidToId.get(img.stampUuid);
@@ -171,12 +303,20 @@ export async function exportImagesZipBlob() {
 
     const displayId = String(rawDisplayId).trim();
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
-    const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
+    const slotKey = `${displayId}_${isBack ? 'back' : 'front'}`;
+    lockedByActiveUuid.add(slotKey);
+    if (exportedSlots.has(slotKey)) continue;
+
+    const resolved = await resolveExportImageEntry(img);
+    if (!resolved) continue;
+
+    const fileName = isBack
+      ? `${displayId}_h.${resolved.extension}`
+      : `${displayId}.${resolved.extension}`;
     if (!ZIP_SAFE_FILENAME_PATTERN.test(fileName)) continue;
 
-    const buffer = await img.blob.arrayBuffer();
-    files[fileName] = new Uint8Array(buffer);
-    lockedByActiveUuid.add(fileName);
+    files[fileName] = resolved.bytes;
+    exportedSlots.add(slotKey);
   }
 
   // Pass 2: fallback by stampId only for legacy/unowned images whose target slot isn't already owned by an active UUID
@@ -188,12 +328,19 @@ export async function exportImagesZipBlob() {
 
     const displayId = String(rawDisplayId).trim();
     const isBack = img.side === 'back' || String(img.id).endsWith('_back');
-    const fileName = isBack ? `${displayId}_h.jpg` : `${displayId}.jpg`;
-    if (!ZIP_SAFE_FILENAME_PATTERN.test(fileName)) continue;
-    if (lockedByActiveUuid.has(fileName) || files[fileName]) continue;
+    const slotKey = `${displayId}_${isBack ? 'back' : 'front'}`;
+    if (lockedByActiveUuid.has(slotKey) || exportedSlots.has(slotKey)) continue;
 
-    const buffer = await img.blob.arrayBuffer();
-    files[fileName] = new Uint8Array(buffer);
+    const resolved = await resolveExportImageEntry(img);
+    if (!resolved) continue;
+
+    const fileName = isBack
+      ? `${displayId}_h.${resolved.extension}`
+      : `${displayId}.${resolved.extension}`;
+    if (!ZIP_SAFE_FILENAME_PATTERN.test(fileName)) continue;
+
+    files[fileName] = resolved.bytes;
+    exportedSlots.add(slotKey);
   }
 
   const fileKeys = Object.keys(files);
