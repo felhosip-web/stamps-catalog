@@ -484,14 +484,88 @@ export async function runZipExtraction({
         return;
       }
 
+      const { baseName, normalizedPath, isMetadata } = pathInfo;
+
+      // Könyvtárbejegyzések ("/" vagy "\" végződés):
+      // Nem kerülnek az imageMap-be, CSV-be vagy IndexedDB-be, és nem foglalnak le képslotot.
+      // A deklarált ZIP-fejlécméretben nem bízunk: a ténylegesen kibontott bájtokat
+      // pufferelés nélkül, streaming módon ellenőrizzük a file.ondata callbackben,
+      // és bármely nem üres könyvtárbejegyzést azonnal elutasítunk.
       if (pathInfo.isDirectory) {
-        if (pathInfo.isMetadata) {
+        if (isMetadata) {
           stats.metadataEntriesSkipped += 1;
         }
+        if (file.compression !== 0 && file.compression !== 8) {
+          abortExtraction(
+            new Error(`A ZIP egyik könyvtárbejegyzése ("${normalizedPath}/") nem támogatott tömörítési módot használ.`)
+          );
+          return;
+        }
+        let dirBytes = 0;
+        const terminateDir = () => {
+          file.ondata = () => {};
+          try {
+            if (typeof file.terminate === 'function') {
+              file.terminate();
+              stats.decoderTerminations += 1;
+            }
+          } catch {
+            // ignore
+          }
+        };
+        activeTerminators.add(terminateDir);
+
+        file.ondata = (err, chunk, final) => {
+          if (abortError) return;
+          if (err) {
+            abortExtraction(
+              new Error(`A ZIP archívum egyik könyvtárbejegyzése ("${normalizedPath}/") sérült vagy hibásan tömörített.`)
+            );
+            return;
+          }
+          if (chunk && chunk.length > 0) {
+            stats.uncompressedBytesObserved += chunk.length;
+            if (chunk.length > stats.maxChunkUncompressedBytes) {
+              stats.maxChunkUncompressedBytes = chunk.length;
+            }
+            const nextEntryBytes = dirBytes + chunk.length;
+            const nextTotalBytes = totalUncompressedBytes + chunk.length;
+            if (nextEntryBytes > ZIP_WORKER_LIMITS.MAX_ENTRY_BYTES) {
+              abortExtraction(
+                new Error(
+                  `A ZIP archívumban található könyvtárbejegyzés ("${normalizedPath}/") kibontott mérete meghaladja a megengedett ${formatLimitMiB(ZIP_WORKER_LIMITS.MAX_ENTRY_BYTES)} MB korlátot.`
+                )
+              );
+              return;
+            }
+            if (nextTotalBytes > ZIP_WORKER_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+              abortExtraction(
+                new Error(
+                  `A ZIP archívum kibontott adatai meghaladják a megengedett ${formatLimitMiB(ZIP_WORKER_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES)} MB összméretet.`
+                )
+              );
+              return;
+            }
+            dirBytes = nextEntryBytes;
+            totalUncompressedBytes = nextTotalBytes;
+            stats.uncompressedBytesProcessed = totalUncompressedBytes;
+
+            abortExtraction(
+              new Error(
+                `A ZIP archívumban található könyvtárbejegyzés ("${normalizedPath}/") nem üres adatot tartalmaz, ezért az import megszakadt.`
+              )
+            );
+            return;
+          }
+          if (final) {
+            activeTerminators.delete(terminateDir);
+            stats.entriesCompleted += 1;
+          }
+        };
+
+        file.start();
         return;
       }
-
-      const { baseName, normalizedPath, isMetadata } = pathInfo;
 
       // macOS metaadat-bejegyzések (__MACOSX, ._*, .DS_Store):
       // Nem kerülnek az imageMap-be vagy CSV-be, de a kibontott méretüket pufferelés nélkül mérjük a DoS-korlátokhoz.

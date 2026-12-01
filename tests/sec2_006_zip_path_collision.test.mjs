@@ -983,6 +983,183 @@ test('SEC2-006-30: Dangerous path after valid entries still aborts before any In
   assert.equal(stamps[0].id, 'B0001');
 });
 
+function patchZipEntryDeclaredSizes(zipBytes, newUncompressedSize) {
+  const out = new Uint8Array(zipBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  for (let i = 0; i <= out.length - 30; i++) {
+    const sig = view.getUint32(i, true);
+    if (sig === 0x04034b50) {
+      view.setUint32(i + 22, newUncompressedSize >>> 0, true);
+    } else if (sig === 0x02014b50 && i <= out.length - 46) {
+      view.setUint32(i + 24, newUncompressedSize >>> 0, true);
+    }
+  }
+  return out;
+}
+
+// --- DIRECTORY ENTRY STREAMING & SIZE CHECKS (31-35) ---
+
+// 31. Üres könyvtárbejegyzések elfogadása (stored és deflated is)
+test('SEC2-006-31: Accepts empty directory entries ("/", "\\", stored and deflated) without reserving slots or adding to imageMap', async () => {
+  await clearDbState();
+  const validFront = makeJpegPayload([0xe0, 0x31]);
+  const zipped = fflate.zipSync({
+    'empty_stored/': [new Uint8Array(0), { level: 0 }],
+    'empty_deflated/': [new Uint8Array(0), { level: 6 }],
+    'win_dir\\sub\\': [new Uint8Array(0), { level: 0 }],
+    'B0001.jpg/': [new Uint8Array(0), { level: 0 }], // Directory named like image must NOT reserve B0001:front
+    'backup.csv': [new TextEncoder().encode('id;uuid;megnevezes\r\nB0001;u-dir;Üres mappák OK'), { level: 6 }],
+    'empty_deflated/B0001.jpg': [validFront, { level: 6 }]
+  });
+
+  const direct = await workerMod.runZipExtraction({
+    zipFile: new Blob([zipped], { type: 'application/zip' }),
+    hasExternalCsv: false
+  });
+  assert.equal(direct.images.length, 1);
+  assert.equal(direct.images[0][0], 'B0001');
+  assert.equal(direct.stats.entriesCompleted, 6);
+
+  const { result } = await importViaWorkerAndTrack({
+    zipFile: /** @type {any} */ (new Blob([zipped], { type: 'application/zip' }))
+  });
+  assert.equal(result.importedCount, 1);
+  assert.equal(result.imageCount, 1);
+  const pair = await dbMod.getImagesForStamp('u-dir', 'B0001');
+  assert.deepEqual(new Uint8Array(await pair.front.blob.arrayBuffer()), validFront);
+});
+
+// 32. Nem üres könyvtárbejegyzés biztonságos elutasítása (akár 0-ra hamisított deklarált mérettel is)
+test('SEC2-006-32: Rejects non-empty directory entries via actual streamed bytes even when declared size is spoofed to 0', async () => {
+  await clearDbState();
+  await seedStamp(
+    { id: 'B0001', uuid: 'u-keep-32', megnevezes: 'Védett 32' },
+    new Blob([makeJpegPayload([0xe0, 0x32])], { type: 'image/jpeg' }),
+    null
+  );
+
+  for (const dirName of ['folder/', 'win_folder\\', '__MACOSX/', 'B0001.jpg/']) {
+    idbHarness.resetTxCounter();
+    const rawZip = fflate.zipSync(
+      {
+        [dirName]: new TextEncoder().encode('hidden-payload-inside-directory')
+      },
+      { level: 6 }
+    );
+    const spoofedHeaderZip = patchZipEntryDeclaredSizes(rawZip, 0);
+    await expectWorkerImportFailure(
+      { zipFile: /** @type {any} */ (new Blob([spoofedHeaderZip], { type: 'application/zip' })), replaceAll: true },
+      /könyvtárbejegyzés.*nem üres adatot tartalmaz/i
+    );
+    assert.equal(idbHarness.getReadwriteTxCount(), 0);
+  }
+
+  const stamps = await dbMod.getAllStamps();
+  assert.equal(stamps.length, 1);
+  assert.equal(stamps[0].uuid, 'u-keep-32');
+});
+
+// 33. Könyvtárbejegyzés tartalma nem kerül az imageMap-be és nem kerül az IndexedDB-be
+test('SEC2-006-33: Directory entry payload never enters imageMap or IndexedDB', async () => {
+  await clearDbState();
+  idbHarness.resetTxCounter();
+
+  // Archive containing ONLY empty directory entries produces an empty imageMap & zero DB transactions
+  const dirsOnlyZip = makeZipBlob({
+    'images/': new Uint8Array(0),
+    'B0001.jpg/': new Uint8Array(0),
+    'nested\\sub\\': new Uint8Array(0)
+  });
+  const direct = await workerMod.runZipExtraction({ zipFile: dirsOnlyZip, hasExternalCsv: true });
+  assert.equal(direct.images.length, 0);
+  assert.equal(direct.csvFromZip, '');
+
+  await expectWorkerImportFailure(
+    {
+      zipFile: /** @type {any} */ (
+        makeZipBlob({
+          'B0001.jpg/': makeJpegPayload([0xe0, 0x33]) // Real JPEG header hidden in directory entry
+        })
+      )
+    },
+    /könyvtárbejegyzés.*nem üres/i
+  );
+  assert.equal(idbHarness.getReadwriteTxCount(), 0);
+  assert.equal((await dbMod.getAllStamps()).length, 0);
+  assert.equal((await dbMod.getAllImages()).length, 0);
+});
+
+// 34. Túlméretes könyvtárbejegyzés (25 MiB) nem kerülheti meg a 20 MiB-os bejegyzéskorlátot
+test('SEC2-006-34: Oversized 25 MiB directory bomb (even with declared size spoofed to 0) aborts early in file.ondata', async () => {
+  await clearDbState();
+  idbHarness.resetTxCounter();
+
+  const bombDirPayload = new Uint8Array(25 * 1024 * 1024);
+  const rawBomb = fflate.zipSync(
+    {
+      'bomb_dir/': bombDirPayload,
+      'B0001.jpg': makeJpegPayload([0xe0, 0x34])
+    },
+    { level: 9 }
+  );
+  const spoofedBomb = patchZipEntryDeclaredSizes(rawBomb, 0);
+
+  const { stats } = await expectWorkerImportFailure(
+    { zipFile: /** @type {any} */ (new Blob([spoofedBomb], { type: 'application/zip' })) },
+    /könyvtárbejegyzés.*(nem üres|20 MB korlátot)/i
+  );
+
+  assert.equal(idbHarness.getReadwriteTxCount(), 0);
+  assert.equal(stats.entriesSeen, 1); // Aborted during bomb_dir/ before B0001.jpg was even reached
+  assert.equal(stats.entriesCompleted, 0);
+  assert.ok(stats.decoderTerminations >= 1);
+  assert.ok(stats.uncompressedBytesObserved < 10 * 1024 * 1024); // Stopped on first chunk far below 25 MiB!
+  assert.equal((await dbMod.getAllImages()).length, 0);
+});
+
+// 35. Könyvtárbejegyzések nem kerülhetik meg a 150 MiB-os teljes kibontott méretkorlátot
+test('SEC2-006-35: Directory entries cannot bypass the 150 MiB total uncompressed size limit', async () => {
+  await clearDbState();
+  idbHarness.resetTxCounter();
+
+  // Case A: 10 x 16 MiB directory entries (160 MiB) stopped immediately on entry #1
+  const dirChunk16M = new Uint8Array(16 * 1024 * 1024);
+  /** @type {Record<string, Uint8Array>} */
+  const multiBombDirs = {};
+  for (let i = 0; i < 10; i++) {
+    multiBombDirs[`dir_bomb_${i}/`] = dirChunk16M;
+  }
+  const zipDirsBomb = makeZipBlob(multiBombDirs, 9);
+  const { stats: statsA } = await expectWorkerImportFailure(
+    { zipFile: /** @type {any} */ (zipDirsBomb) },
+    /könyvtárbejegyzés.*(nem üres|20 MB korlátot|150 MB összméretet)/i
+  );
+  assert.equal(statsA.entriesSeen, 1);
+  assert.ok(statsA.uncompressedBytesObserved < 10 * 1024 * 1024);
+
+  // Case B: 15 valid 9.9 MiB images (148.5 MiB) + 10 MiB directory entry cannot bypass 150 MiB cumulative limit
+  const img99 = new Uint8Array(Math.floor(9.9 * 1024 * 1024));
+  img99.set(makeJpegPayload([0xe0, 0x35]), 0);
+  /** @type {Record<string, Uint8Array>} */
+  const entriesB = {};
+  for (let i = 1; i <= 15; i++) {
+    entriesB[`B${String(i).padStart(4, '0')}.jpg`] = img99;
+  }
+  entriesB['overflow_dir/'] = new Uint8Array(10 * 1024 * 1024);
+  const zipOverflowDir = makeZipBlob(entriesB, 9);
+
+  const { stats: statsB } = await expectWorkerImportFailure(
+    { zipFile: /** @type {any} */ (zipOverflowDir) },
+    /150 MB összméretet|könyvtárbejegyzés.*nem üres/i
+  );
+  assert.equal(statsB.entriesCompleted, 15);
+  assert.equal(statsB.entriesSeen, 16);
+  assert.ok(statsB.decoderTerminations >= 1);
+  assert.ok(statsB.uncompressedBytesProcessed <= exportMod.ZIP_IMPORT_LIMITS.MAX_TOTAL_UNCOMPRESSED_BYTES);
+  assert.equal(idbHarness.getReadwriteTxCount(), 0);
+  assert.equal((await dbMod.getAllImages()).length, 0);
+});
+
 let passed = 0;
 for (const { name, fn } of tests) {
   try {
