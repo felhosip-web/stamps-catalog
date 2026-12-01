@@ -33,6 +33,179 @@ function formatLimitMiB(bytes) {
   return Math.max(1, Math.round(bytes / (1024 * 1024)));
 }
 
+export const IMAGE_MAGIC_INSPECT_BYTES = 12;
+
+export const IMAGE_EXTENSION_SPECS = Object.freeze({
+  jpg: Object.freeze({ format: 'jpeg', mime: 'image/jpeg', minMagicBytes: 3 }),
+  jpeg: Object.freeze({ format: 'jpeg', mime: 'image/jpeg', minMagicBytes: 3 }),
+  png: Object.freeze({ format: 'png', mime: 'image/png', minMagicBytes: 8 }),
+  gif: Object.freeze({ format: 'gif', mime: 'image/gif', minMagicBytes: 6 }),
+  webp: Object.freeze({ format: 'webp', mime: 'image/webp', minMagicBytes: 12 })
+});
+
+/**
+ * Bináris magic byte fejléc alapján felismeri a támogatott képformátumot
+ * (JPEG, PNG, GIF87a, GIF89a, WebP). Kizárólag a kezdő bájtokat vizsgálja.
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | null | undefined} input
+ * @returns {{ format: 'jpeg'|'png'|'gif'|'webp', variant: string, mime: string } | null}
+ */
+export function detectImageFormatFromMagicBytes(input) {
+  if (!input) return null;
+  /** @type {Uint8Array} */
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else if (ArrayBuffer.isView(input)) {
+    bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  } else {
+    return null;
+  }
+
+  if (bytes.length === 0) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { format: 'png', variant: 'PNG', mime: 'image/png' };
+  }
+
+  // JPEG: FF D8 FF
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { format: 'jpeg', variant: 'JPEG', mime: 'image/jpeg' };
+  }
+
+  // GIF87a / GIF89a: 47 49 46 38 (37|39) 61
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    bytes[5] === 0x61
+  ) {
+    if (bytes[4] === 0x37) {
+      return { format: 'gif', variant: 'GIF87a', mime: 'image/gif' };
+    }
+    if (bytes[4] === 0x39) {
+      return { format: 'gif', variant: 'GIF89a', mime: 'image/gif' };
+    }
+  }
+
+  // WebP: "RIFF" (0..3) és "WEBP" (8..11)
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { format: 'webp', variant: 'WEBP', mime: 'image/webp' };
+  }
+
+  return null;
+}
+
+/**
+ * Ellenőrzi a kiterjesztés, a MIME-típus és a magic byte fejléc teljes összhangját.
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | null | undefined} headerBytes
+ * @param {{ expectedExtension?: string, expectedMimeType?: string, fileName?: string }} options
+ */
+export function validateImageMagicBytes(
+  headerBytes,
+  { expectedExtension = '', expectedMimeType = undefined, fileName = '' } = {}
+) {
+  const label = fileName ? `"${fileName}"` : 'a képfájl';
+  const ext = String(expectedExtension || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '');
+
+  const spec = Object.hasOwn(IMAGE_EXTENSION_SPECS, ext)
+    ? IMAGE_EXTENSION_SPECS[/** @type {keyof typeof IMAGE_EXTENSION_SPECS} */ (ext)]
+    : null;
+  if (!spec) {
+    return {
+      valid: false,
+      error: `Nem támogatott képfájl-kiterjesztés (${label}). Támogatott formátumok: JPEG, PNG, GIF, WebP.`
+    };
+  }
+
+  const normalizedMime =
+    expectedMimeType !== undefined && expectedMimeType !== null
+      ? String(expectedMimeType).trim().toLowerCase()
+      : spec.mime;
+
+  if (!normalizedMime || normalizedMime !== spec.mime) {
+    return {
+      valid: false,
+      error: `A képfájl MIME-típusa ("${normalizedMime || 'ismeretlen'}") nem egyezik a várt kiterjesztéssel (${label}).`
+    };
+  }
+
+  /** @type {Uint8Array} */
+  let bytes;
+  if (headerBytes instanceof Uint8Array) {
+    bytes = headerBytes;
+  } else if (headerBytes instanceof ArrayBuffer) {
+    bytes = new Uint8Array(headerBytes);
+  } else if (headerBytes && ArrayBuffer.isView(headerBytes)) {
+    bytes = new Uint8Array(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+  } else {
+    bytes = new Uint8Array(0);
+  }
+
+  if (bytes.length === 0) {
+    return {
+      valid: false,
+      error: `A ZIP archívumban található kép (${label}) üres vagy sérült.`
+    };
+  }
+
+  const detected = detectImageFormatFromMagicBytes(bytes);
+  if (detected && (detected.format !== spec.format || detected.mime !== normalizedMime)) {
+    return {
+      valid: false,
+      error: `A ZIP archívumban található kép (${label}) tartalma (${detected.variant}) nem egyezik a fájlkiterjesztéssel vagy a MIME-típussal.`
+    };
+  }
+
+  if (bytes.length < spec.minMagicBytes) {
+    return {
+      valid: false,
+      error: `A ZIP archívumban található kép (${label}) fejléce túl rövid vagy hiányos.`
+    };
+  }
+
+  if (!detected) {
+    return {
+      valid: false,
+      error: `A ZIP archívumban található kép (${label}) nem érvényes vagy nem támogatott képformátum (magic byte ellenőrzés sikertelen).`
+    };
+  }
+
+  return {
+    valid: true,
+    format: detected.format,
+    variant: detected.variant,
+    mime: detected.mime
+  };
+}
+
 /**
  * Az fflate@0.8.2 szinkron UnzipPassThrough és UnzipInflate dekódereinek csomagolói:
  * `terminate()` esetén elengedik a belső dekódert és megakadályozzák a további `_inner.push()` hívásokat.
@@ -187,8 +360,17 @@ export async function runZipExtraction({
       if (!baseName || baseName.startsWith('._')) return;
 
       const isCsv = !hasExternalCsv && !csvFound && baseName.toLowerCase().endsWith('.csv');
-      const imgMatch = !isCsv ? /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|webp)$/i.exec(baseName) : null;
-      if (!isCsv && !imgMatch) return;
+      const imgMatch = !isCsv ? /^(.+?)(?:_(h|hatoldal|back))?\.(jpe?g|png|gif|webp)$/i.exec(baseName) : null;
+      if (!isCsv && !imgMatch) {
+        if (/^(.+?)(?:_(h|hatoldal|back))?\.(svg|bmp|tiff?|ico|heic|avif|raw)$/i.test(baseName)) {
+          abortExtraction(
+            new Error(
+              `A ZIP archívumban található kép ("${baseName}") nem támogatott formátumú. Támogatott formátumok: JPEG, PNG, GIF, WebP.`
+            )
+          );
+        }
+        return;
+      }
 
       if (file.compression !== 0 && file.compression !== 8) {
         abortExtraction(
@@ -199,10 +381,18 @@ export async function runZipExtraction({
 
       if (isCsv) csvFound = true;
 
+      const imgExt = imgMatch ? imgMatch[3].toLowerCase() : '';
+      const imgSpec = imgMatch
+        ? IMAGE_EXTENSION_SPECS[/** @type {keyof typeof IMAGE_EXTENSION_SPECS} */ (imgExt)]
+        : null;
       const entryLimit = imgMatch ? ZIP_WORKER_LIMITS.MAX_IMAGE_ENTRY_BYTES : ZIP_WORKER_LIMITS.MAX_ENTRY_BYTES;
       let entryBytes = 0;
       /** @type {Uint8Array[]} */
       let entryChunks = [];
+      /** @type {Uint8Array | null} */
+      const headerBytes = imgMatch ? new Uint8Array(IMAGE_MAGIC_INSPECT_BYTES) : null;
+      let headerLength = 0;
+      let headerValidated = false;
       /** @type {TextDecoder | null} */
       const csvDecoder = isCsv ? new TextDecoder('utf-8') : null;
       /** @type {string[]} */
@@ -266,6 +456,27 @@ export async function runZipExtraction({
             return;
           }
 
+          if (headerBytes && imgSpec) {
+            if (headerLength < IMAGE_MAGIC_INSPECT_BYTES) {
+              const copyLen = Math.min(IMAGE_MAGIC_INSPECT_BYTES - headerLength, chunk.length);
+              headerBytes.set(chunk.subarray(0, copyLen), headerLength);
+              headerLength += copyLen;
+            }
+            if (!headerValidated && headerLength >= imgSpec.minMagicBytes) {
+              const earlyCheck = validateImageMagicBytes(headerBytes.subarray(0, headerLength), {
+                expectedExtension: imgExt,
+                expectedMimeType: imgSpec.mime,
+                fileName: baseName
+              });
+              if (!earlyCheck.valid) {
+                entryChunks.length = 0;
+                abortExtraction(new Error(earlyCheck.error));
+                return;
+              }
+              headerValidated = true;
+            }
+          }
+
           entryBytes = nextEntryBytes;
           totalUncompressedBytes = nextTotalBytes;
           stats.uncompressedBytesProcessed = totalUncompressedBytes;
@@ -279,6 +490,49 @@ export async function runZipExtraction({
 
         if (final) {
           activeTerminators.delete(terminateEntry);
+
+          if (imgMatch && imgSpec) {
+            if (entryBytes === 0) {
+              entryChunks.length = 0;
+              abortExtraction(
+                new Error(`A ZIP archívumban található kép ("${baseName}") üres (0 bájt), ezért nem importálható.`)
+              );
+              return;
+            }
+
+            if (!headerValidated) {
+              const finalCheck = validateImageMagicBytes(
+                headerBytes ? headerBytes.subarray(0, headerLength) : new Uint8Array(0),
+                {
+                  expectedExtension: imgExt,
+                  expectedMimeType: imgSpec.mime,
+                  fileName: baseName
+                }
+              );
+              if (!finalCheck.valid) {
+                entryChunks.length = 0;
+                abortExtraction(new Error(finalCheck.error));
+                return;
+              }
+              headerValidated = true;
+            }
+
+            stats.entriesCompleted += 1;
+            const stampId = imgMatch[1].trim();
+            const isBack = Boolean(imgMatch[2]);
+            const blob = new Blob(/** @type {BlobPart[]} */ (entryChunks), { type: imgSpec.mime });
+            entryChunks.length = 0;
+
+            const current = imageMap.get(stampId) || {};
+            if (isBack) {
+              current.backBlob = blob;
+            } else {
+              current.frontBlob = blob;
+            }
+            imageMap.set(stampId, current);
+            return;
+          }
+
           stats.entriesCompleted += 1;
 
           if (entryBytes === 0) {
@@ -292,24 +546,6 @@ export async function runZipExtraction({
             if (tail) csvParts.push(tail);
             csvFromZip = csvParts.join('');
             csvParts.length = 0;
-            return;
-          }
-
-          if (imgMatch) {
-            const stampId = imgMatch[1].trim();
-            const isBack = Boolean(imgMatch[2]);
-            const ext = imgMatch[3].toLowerCase();
-            const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-            const blob = new Blob(/** @type {BlobPart[]} */ (entryChunks), { type: mime });
-            entryChunks.length = 0;
-
-            const current = imageMap.get(stampId) || {};
-            if (isBack) {
-              current.backBlob = blob;
-            } else {
-              current.frontBlob = blob;
-            }
-            imageMap.set(stampId, current);
           }
         }
       };

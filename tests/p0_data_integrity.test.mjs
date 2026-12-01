@@ -359,8 +359,27 @@ installNodeWebWorker();
 const dbMod = await import('../db.js');
 const exportMod = await import('../export.js');
 
-const makeBlob = (text, type = 'image/jpeg') => new Blob([new TextEncoder().encode(text)], { type });
-const readBlobText = async (blob) => (blob ? new TextDecoder().decode(await blob.arrayBuffer()) : null);
+const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0];
+const makeJpegBytes = (text) => {
+  const payload = new TextEncoder().encode(String(text));
+  const out = new Uint8Array(JPEG_MAGIC.length + payload.length);
+  out.set(JPEG_MAGIC, 0);
+  out.set(payload, JPEG_MAGIC.length);
+  return out;
+};
+const decodeJpegLabel = (bytes) => {
+  const hasHdr =
+    bytes.length >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0xe0;
+  return new TextDecoder().decode(hasHdr ? bytes.subarray(4) : bytes);
+};
+const makeBlob = (text, type = 'image/jpeg') =>
+  new Blob([type === 'image/jpeg' ? makeJpegBytes(text) : new TextEncoder().encode(text)], { type });
+const readBlobText = async (blob) =>
+  blob ? decodeJpegLabel(new Uint8Array(await blob.arrayBuffer())) : null;
 
 const makeCsvFile = (csvText, name = 'test.csv') => ({
   name,
@@ -447,7 +466,7 @@ test('T02: CSV+ZIP merge updates only front side by ID and preserves back side &
   );
 
   const csv = 'id;uuid;megnevezes\r\nB0001;other-uuid-2222;Képes bélyeg módosítva';
-  const zip = await makeZipFile({ 'B0001.jpg': 'FRONT-2' });
+  const zip = await makeZipFile({ 'B0001.jpg': makeJpegBytes('FRONT-2') });
 
   await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip });
 
@@ -475,7 +494,7 @@ test('T03: CSV+ZIP with image named by incoming foreign UUID attaches cleanly to
   );
 
   const csv = `id;uuid;megnevezes\r\nB0001;${foreignUuid};Teszt 2`;
-  const zip = await makeZipFile({ [`${foreignUuid}.jpg`]: 'NEW-FRONT-FROM-FOREIGN-UUID' });
+  const zip = await makeZipFile({ [`${foreignUuid}.jpg`]: makeJpegBytes('NEW-FRONT-FROM-FOREIGN-UUID') });
 
   await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip });
 
@@ -500,8 +519,8 @@ test('T04: ZIP-only import attaches back image without wiping front and skips un
   );
 
   const zip = await makeZipFile({
-    'B0001_h.jpg': 'BACK-ADDED',
-    'B9999.jpg': 'UNMATCHED-ORPHAN'
+    'B0001_h.jpg': makeJpegBytes('BACK-ADDED'),
+    'B9999.jpg': makeJpegBytes('UNMATCHED-ORPHAN')
   });
 
   const res = await exportMod.importCollection({ zipFile: zip });
@@ -520,9 +539,9 @@ test('T05: CSV+ZIP attaches UUID front + ID back independently and prioritizes U
   const u1 = 'uuid-5555';
   const csv = `id;uuid;megnevezes\r\nB0001;${u1};Aszimmetrikus`;
   const zip = await makeZipFile({
-    [`${u1}.jpg`]: 'UUID-FRONT-WINNER',
-    'B0001.jpg': 'ID-FRONT-SHOULD-NOT-WIN',
-    'B0001_h.jpg': 'ID-BACK-SHOULD-ATTACH'
+    [`${u1}.jpg`]: makeJpegBytes('UUID-FRONT-WINNER'),
+    'B0001.jpg': makeJpegBytes('ID-FRONT-SHOULD-NOT-WIN'),
+    'B0001_h.jpg': makeJpegBytes('ID-BACK-SHOULD-ATTACH')
   });
 
   const res = await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip });
@@ -549,7 +568,7 @@ test('T06: Cross-record ID vs UUID conflict aborts merge transaction with full r
     'B0001;u2;Ütköző Rekord'
   ].join('\r\n');
 
-  const zipFile = await makeZipFile({ 'B0001.jpg': 'NEW-IMG-1' });
+  const zipFile = await makeZipFile({ 'B0001.jpg': makeJpegBytes('NEW-IMG-1') });
   await assert.rejects(
     () => exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile }),
     /Ütköző rekordazonosítók/
@@ -593,7 +612,7 @@ test('T08: replaceAll true replaces collection atomically and sets clean ID->UUI
   await seedStamp({ id: 'B0001', uuid: 'old-u', megnevezes: 'Régi' }, makeBlob('OLD'), null);
 
   const csv = 'id;uuid;megnevezes\r\nB0010;new-u;Új bélyeg';
-  const zip = await makeZipFile({ 'B0010.jpg': 'NEW-F', 'B0010_h.jpg': 'NEW-B' });
+  const zip = await makeZipFile({ 'B0010.jpg': makeJpegBytes('NEW-F'), 'B0010_h.jpg': makeJpegBytes('NEW-B') });
 
   const res = await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip, replaceAll: true });
   assert.equal(res.importedCount, 1);
@@ -762,8 +781,8 @@ test('T13: exportImagesZipBlob uses {id}.jpg naming and blocks stale orphan imag
   const fflate = await exportMod.loadFflate();
   const unzipped = fflate.unzipSync(new Uint8Array(await blob.arrayBuffer()));
   assert.deepEqual(Object.keys(unzipped).sort(), ['B0001.jpg', 'B0001_h.jpg']);
-  assert.equal(new TextDecoder().decode(unzipped['B0001.jpg']), 'ACTIVE-FRONT');
-  assert.equal(new TextDecoder().decode(unzipped['B0001_h.jpg']), 'ACTIVE-BACK');
+  assert.equal(decodeJpegLabel(unzipped['B0001.jpg']), 'ACTIVE-FRONT');
+  assert.equal(decodeJpegLabel(unzipped['B0001_h.jpg']), 'ACTIVE-BACK');
 });
 
 // T14: Full round-trip Export -> Clear -> Restore -> Merge with new CSV UUIDs -> Re-export
@@ -816,9 +835,9 @@ test('T14: Full export -> restore -> merge round-trip preserves UUIDs, filenames
   const fflate = await exportMod.loadFflate();
   const entries2 = fflate.unzipSync(new Uint8Array(await zip2.blob.arrayBuffer()));
   assert.deepEqual(Object.keys(entries2).sort(), ['B0001.jpg', 'B0001_h.jpg', 'B0002.jpg']);
-  assert.equal(new TextDecoder().decode(entries2['B0001.jpg']), 'K-FRONT');
-  assert.equal(new TextDecoder().decode(entries2['B0001_h.jpg']), 'K-BACK');
-  assert.equal(new TextDecoder().decode(entries2['B0002.jpg']), 'P-FRONT');
+  assert.equal(decodeJpegLabel(entries2['B0001.jpg']), 'K-FRONT');
+  assert.equal(decodeJpegLabel(entries2['B0001_h.jpg']), 'K-BACK');
+  assert.equal(decodeJpegLabel(entries2['B0002.jpg']), 'P-FRONT');
 });
 
 // T15: End-to-end saveStampWithImages -> importCollection merge -> getThumbnailBlob + getImagesForStamp + ZIP export

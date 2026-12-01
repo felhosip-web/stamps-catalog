@@ -342,8 +342,27 @@ installNodeWebWorker();
 const dbMod = await import('../db.js');
 const exportMod = await import('../export.js');
 
-const makeBlob = (text, type = 'image/jpeg') => new Blob([new TextEncoder().encode(text)], { type });
-const readBlobText = async (blob) => (blob ? new TextDecoder().decode(await blob.arrayBuffer()) : null);
+const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0];
+const makeJpegBytes = (text) => {
+  const payload = new TextEncoder().encode(String(text));
+  const out = new Uint8Array(JPEG_MAGIC.length + payload.length);
+  out.set(JPEG_MAGIC, 0);
+  out.set(payload, JPEG_MAGIC.length);
+  return out;
+};
+const decodeJpegLabel = (bytes) => {
+  const hasHdr =
+    bytes.length >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0xe0;
+  return new TextDecoder().decode(hasHdr ? bytes.subarray(4) : bytes);
+};
+const makeBlob = (text, type = 'image/jpeg') =>
+  new Blob([type === 'image/jpeg' ? makeJpegBytes(text) : new TextEncoder().encode(text)], { type });
+const readBlobText = async (blob) =>
+  blob ? decodeJpegLabel(new Uint8Array(await blob.arrayBuffer())) : null;
 
 const makeCsvFile = (csvText, name = 'test.csv') => ({
   name,
@@ -557,10 +576,10 @@ test('SEC2-09: Valid IDs ("B123" and "B0001") preserve exact front/back ZIP file
     'B0001;u-0001;Négyjegyű ID'
   ].join('\r\n');
   const zip = await makeZipFile({
-    'B123.jpg': 'F123',
-    'B123_h.jpg': 'B123H',
-    'B0001.jpg': 'F0001',
-    'B0001_h.jpg': 'B0001H'
+    'B123.jpg': makeJpegBytes('F123'),
+    'B123_h.jpg': makeJpegBytes('B123H'),
+    'B0001.jpg': makeJpegBytes('F0001'),
+    'B0001_h.jpg': makeJpegBytes('B0001H')
   });
 
   await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip, replaceAll: true });
@@ -570,10 +589,10 @@ test('SEC2-09: Valid IDs ("B123" and "B0001") preserve exact front/back ZIP file
   const fflate = await exportMod.loadFflate();
   const entries = fflate.unzipSync(new Uint8Array(await exported.blob.arrayBuffer()));
   assert.deepEqual(Object.keys(entries).sort(), ['B0001.jpg', 'B0001_h.jpg', 'B123.jpg', 'B123_h.jpg']);
-  assert.equal(new TextDecoder().decode(entries['B123.jpg']), 'F123');
-  assert.equal(new TextDecoder().decode(entries['B123_h.jpg']), 'B123H');
-  assert.equal(new TextDecoder().decode(entries['B0001.jpg']), 'F0001');
-  assert.equal(new TextDecoder().decode(entries['B0001_h.jpg']), 'B0001H');
+  assert.equal(decodeJpegLabel(entries['B123.jpg']), 'F123');
+  assert.equal(decodeJpegLabel(entries['B123_h.jpg']), 'B123H');
+  assert.equal(decodeJpegLabel(entries['B0001.jpg']), 'F0001');
+  assert.equal(decodeJpegLabel(entries['B0001_h.jpg']), 'B0001H');
 });
 
 // 10. P0-1 UUID-based image pairing & local UUID preservation stays intact with SEC2-001 validation
@@ -582,7 +601,7 @@ test('SEC2-10: P0-1 UUID preservation and UUID/ID image pairing continue working
   await seedStamp({ id: 'B0001', uuid: 'local-u1', megnevezes: 'Eredeti' }, makeBlob('LOCAL-F'), makeBlob('LOCAL-B'));
 
   const csv = 'id;uuid;megnevezes\r\nB0001;foreign-u1;Frissített';
-  const zip = await makeZipFile({ 'foreign-u1.jpg': 'UPDATED-F' });
+  const zip = await makeZipFile({ 'foreign-u1.jpg': makeJpegBytes('UPDATED-F') });
 
   await exportMod.importCollection({ csvFile: makeCsvFile(csv), zipFile: zip });
 

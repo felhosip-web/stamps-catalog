@@ -391,8 +391,11 @@ test('W02: Real Worker thread handles mixed STORE/DEFLATE multi-image ZIP and Hu
     'B0001;u-w1;Árvíztűrő tükörfúrógép;őűÁÉŐŰ\r\n' +
     'B0002;u-w2;Második tétel;próba\r\n';
   const img1Front = new Uint8Array(64 * 1024).fill(0x11);
+  img1Front.set([0xff, 0xd8, 0xff, 0xe0], 0);
   const img1Back = new Uint8Array(64 * 1024).fill(0x22);
+  img1Back.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
   const img2Front = new Uint8Array(48 * 1024).fill(0x33);
+  img2Front.set([0x52, 0x49, 0x46, 0x46, 0x00, 0xc0, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50], 0);
 
   const zipped = fflate.zipSync({
     'backup.csv': [new TextEncoder().encode(csv), { level: 6 }],
@@ -546,7 +549,9 @@ test('W04: Real zip-worker.js terminates on 120 MiB ZIP bomb and shuts down spaw
   await clearDbState();
   const prevCount = spawnedNodeWorkers.length;
 
-  const bomb = fflate.zipSync({ 'B0001.jpg': new Uint8Array(120 * 1024 * 1024) }, { level: 9 });
+  const bombPayload = new Uint8Array(120 * 1024 * 1024);
+  bombPayload.set([0xff, 0xd8, 0xff, 0xe0], 0);
+  const bomb = fflate.zipSync({ 'B0001.jpg': bombPayload }, { level: 9 });
   const bombBlob = new Blob([bomb], { type: 'application/zip' });
   let stats = null;
 
@@ -579,7 +584,7 @@ test('W05: Worker startup failure or missing Worker global fails cleanly with no
   await clearDbState();
   const validZip = fflate.zipSync({
     'data.csv': new TextEncoder().encode('id;uuid;megnevezes\r\nB0001;u-nofallback;Ne fusson'),
-    'B0001.jpg': new TextEncoder().encode('IMG')
+    'B0001.jpg': new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x49, 0x4d, 0x47])
   });
   const zipBlob = new Blob([validZip], { type: 'application/zip' });
 

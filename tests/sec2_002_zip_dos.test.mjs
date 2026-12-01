@@ -324,8 +324,27 @@ const exportMod = await import('../export.js');
 const workerMod = await import('../zip-worker.js');
 const fflate = await exportMod.loadFflate();
 
-const makeBlob = (text, type = 'image/jpeg') => new Blob([new TextEncoder().encode(text)], { type });
-const readBlobText = async (blob) => (blob ? new TextDecoder().decode(await blob.arrayBuffer()) : null);
+const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0];
+const makeJpegBytes = (text) => {
+  const payload = new TextEncoder().encode(String(text));
+  const out = new Uint8Array(JPEG_MAGIC.length + payload.length);
+  out.set(JPEG_MAGIC, 0);
+  out.set(payload, JPEG_MAGIC.length);
+  return out;
+};
+const decodeJpegLabel = (bytes) => {
+  const hasHdr =
+    bytes.length >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0xe0;
+  return new TextDecoder().decode(hasHdr ? bytes.subarray(4) : bytes);
+};
+const makeBlob = (text, type = 'image/jpeg') =>
+  new Blob([type === 'image/jpeg' ? makeJpegBytes(text) : new TextEncoder().encode(text)], { type });
+const readBlobText = async (blob) =>
+  blob ? decodeJpegLabel(new Uint8Array(await blob.arrayBuffer())) : null;
 
 const makeCsvFile = (csvText, name = 'test.csv') => ({
   name,
@@ -425,8 +444,8 @@ test('SEC2-002-01: Normal valid ZIP (CSV + front/back JPEG) imports cleanly', as
   const zip = makeZipFile(
     {
       'backup.csv': csv,
-      'B0001.jpg': 'VALID-FRONT',
-      'B0001_h.jpg': 'VALID-BACK'
+      'B0001.jpg': makeJpegBytes('VALID-FRONT'),
+      'B0001_h.jpg': makeJpegBytes('VALID-BACK')
     },
     { level: 6 }
   );
@@ -445,7 +464,7 @@ test('SEC2-002-02: Archive under MAX_COMPRESSED_BYTES (including exact boundary)
   await clearDbState();
   const zip = makeZipFile({
     'backup.csv': 'id;uuid;megnevezes\r\nB0001;u-002;Határérték teszt',
-    'B0001.jpg': 'OK-BOUNDARY'
+    'B0001.jpg': makeJpegBytes('OK-BOUNDARY')
   });
   // Confirm zipFile.size === MAX_COMPRESSED_BYTES does not trigger false rejection
   const exactBoundaryFile = {
@@ -496,7 +515,7 @@ test('SEC2-002-04: Archive right at MAX_ENTRY_COUNT (5000 entries) is accepted',
   await clearDbState();
   /** @type {Record<string, Uint8Array>} */
   const entries = {};
-  entries['B0001.jpg'] = new TextEncoder().encode('IMG-5000');
+  entries['B0001.jpg'] = makeJpegBytes('IMG-5000');
   entries['data.csv'] = new TextEncoder().encode('id;uuid;megnevezes\r\nB0001;u-5000;Ötezredik');
   const empty = new Uint8Array(0);
   for (let i = 0; i < exportMod.ZIP_IMPORT_LIMITS.MAX_ENTRY_COUNT - 2; i++) {
@@ -535,6 +554,7 @@ test('SEC2-002-06: Archive whose cumulative uncompressed size exceeds MAX_TOTAL_
   // Each image is 9.5 MiB (< 10 MiB image limit), 17 images = 161.5 MiB (> 150 MiB total limit)
   const entrySize = Math.floor(9.5 * 1024 * 1024);
   const chunk95 = new Uint8Array(entrySize);
+  chunk95.set(JPEG_MAGIC, 0);
   /** @type {Record<string, Uint8Array>} */
   const entries = {};
   for (let i = 1; i <= 17; i++) {
@@ -602,6 +622,7 @@ test('SEC2-002-08: Rejects under-declared bomb sizes and handles over-declared t
 
   // 8a: Header lies and claims originalSize = 10 bytes, actual DEFLATE stream is 11 MiB image (> 10 MiB)
   const payload11M = new Uint8Array(11 * 1024 * 1024);
+  payload11M.set(JPEG_MAGIC, 0);
   const rawBomb = fflate.zipSync({ 'B0001.jpg': payload11M }, { level: 9 });
   const patchedUnder = patchZipDeclaredSizes(rawBomb, 10);
 
@@ -615,7 +636,7 @@ test('SEC2-002-08: Rejects under-declared bomb sizes and handles over-declared t
   const tinyRaw = fflate.zipSync(
     {
       'data.csv': new TextEncoder().encode('id;uuid;megnevezes\r\nB0001;u-spoof;Érvényes kicsi'),
-      'B0001.jpg': new TextEncoder().encode('TINY-VALID-IMAGE')
+      'B0001.jpg': makeJpegBytes('TINY-VALID-IMAGE')
     },
     { level: 6 }
   );
@@ -633,6 +654,7 @@ test('SEC2-002-09: High-ratio 120 MiB DEFLATE bomb aborts early (~10 MiB) withou
   // Entry #1: 120 MiB compressible bomb; Entry #2: 400 KiB deterministic incompressible payload
   // so total compressed ZIP exceeds 256 KiB read window and proves trailing slice() reads never occur.
   const bombBytes = new Uint8Array(120 * 1024 * 1024);
+  bombBytes.set(JPEG_MAGIC, 0);
   const trailingTail = new Uint8Array(400 * 1024);
   randomFillSync(trailingTail);
   const compressedBomb = fflate.zipSync(
@@ -684,7 +706,9 @@ test('SEC2-002-10: Rejected ZIP bomb with external CSV and replaceAll:true leave
   await clearDbState();
   await seedStamp({ id: 'B0001', uuid: 'u-keep', megnevezes: 'Eredeti védett' }, makeBlob('KEEP-F'), makeBlob('KEEP-B'));
 
-  const bombZip = makeZipFile({ 'B0001.jpg': new Uint8Array(11 * 1024 * 1024) }, { level: 9 });
+  const bombPayload = new Uint8Array(11 * 1024 * 1024);
+  bombPayload.set(JPEG_MAGIC, 0);
+  const bombZip = makeZipFile({ 'B0001.jpg': bombPayload }, { level: 9 });
   const externalCsv = makeCsvFile('id;uuid;megnevezes\r\nB0099;u-new;Felülíró próba');
 
   await assert.rejects(
@@ -707,6 +731,7 @@ test('SEC2-002-11: Image exceeding 10 MiB MAX_IMAGE_ENTRY_BYTES is rejected whil
   await clearDbState();
 
   const overImg = new Uint8Array(exportMod.ZIP_IMPORT_LIMITS.MAX_IMAGE_ENTRY_BYTES + 4096);
+  overImg.set(JPEG_MAGIC, 0);
   const badZip = makeZipFile({ 'B0001.jpg': overImg }, { level: 9 });
   await assert.rejects(
     () => exportMod.importCollection({ zipFile: badZip }),
@@ -723,6 +748,7 @@ test('SEC2-002-11: Image exceeding 10 MiB MAX_IMAGE_ENTRY_BYTES is rejected whil
 
   const okImg = new Uint8Array(512 * 1024);
   okImg.fill(0x55);
+  okImg.set(JPEG_MAGIC, 0);
   const okZip = makeZipFile({ 'data.csv': bigValidCsv, 'B0001.jpg': okImg }, { level: 9 });
   const res = await exportMod.importCollection({ zipFile: okZip });
   assert.equal(res.importedCount, 1);
@@ -736,7 +762,7 @@ test('SEC2-002-12: Preserves P0-1 UUID-preserving merge and SEC2-001 ID rejectio
 
   // Valid P0-1 merge with different CSV UUID and front-only ZIP
   const mergeCsv = makeCsvFile('id;uuid;megnevezes\r\nB0001;u-foreign;Frissített');
-  const mergeZip = makeZipFile({ 'B0001.jpg': 'NEW-F' }, { level: 6 });
+  const mergeZip = makeZipFile({ 'B0001.jpg': makeJpegBytes('NEW-F') }, { level: 6 });
   await exportMod.importCollection({ csvFile: mergeCsv, zipFile: mergeZip });
 
   const stamps = await dbMod.getAllStamps();
@@ -749,7 +775,7 @@ test('SEC2-002-12: Preserves P0-1 UUID-preserving merge and SEC2-001 ID rejectio
   // SEC2-001 invalid CSV ID inside ZIP is still rejected without touching DB
   const evilZip = makeZipFile({
     'evil.csv': 'id;uuid;megnevezes\r\n../../evil;u-evil;Rossz',
-    'B0001.jpg': 'SHOULD-NOT-OVERWRITE'
+    'B0001.jpg': makeJpegBytes('SHOULD-NOT-OVERWRITE')
   });
   await assert.rejects(
     () => exportMod.importCollection({ zipFile: evilZip }),
@@ -898,6 +924,7 @@ test('SEC2-002-15: Measures sync Inflate.push() non-interruptibility mid-call an
 
   // Build 24 MiB of zeros compressed at level 9 (~24 KiB compressed): maximum DEFLATE run-length amplification (~1024x-1032x)
   const zeros24M = new Uint8Array(24 * 1024 * 1024);
+  zeros24M.set(JPEG_MAGIC, 0);
   const rawDeflate = fflate.deflateSync(zeros24M, { level: 9 });
   assert.ok(rawDeflate.byteLength > 16 * 1024);
 
@@ -971,9 +998,11 @@ test('SEC2-002-14: Preserves byte-exact multi-chunk stored/deflated images and m
 
   const imgStored = new Uint8Array(320 * 1024);
   for (let i = 0; i < imgStored.length; i++) imgStored[i] = (i * 29 + 3) & 0xff;
+  imgStored.set(JPEG_MAGIC, 0);
 
   const imgDeflated = new Uint8Array(320 * 1024);
   for (let i = 0; i < imgDeflated.length; i++) imgDeflated[i] = (i * 7 + (i >> 5)) & 0xff;
+  imgDeflated.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
 
   // Construct CSV > 40 KiB with multi-byte Hungarian glyphs positioned right across 8 KiB boundaries
   const padChunk = 'őűÁÉŐŰ'.repeat(1365); // ~16,380 UTF-8 bytes
