@@ -1114,7 +1114,7 @@ async function renderSummaryView() {
                       <span class="breakdown-row-nums">${formatNumber(stats.pieces)} db (${formatNumber(stats.records)} tétel · ${pct}%)</span>
                     </div>
                     <div class="progress-track" aria-hidden="true">
-                      <div class="progress-fill" style="width: ${pct}%"></div>
+                      <div class="progress-fill" data-pct="${Math.max(0, Math.min(100, pct))}"></div>
                     </div>
                   </li>
                 `;
@@ -1130,9 +1130,14 @@ async function renderSummaryView() {
     `;
   };
 
-  $('summary-breakdowns').innerHTML =
+  const breakdownsEl = $('summary-breakdowns');
+  breakdownsEl.innerHTML =
     renderBreakdownCard('Megoszlás állapot szerint', byCondition) +
     renderBreakdownCard('Megoszlás típus szerint', byType);
+  breakdownsEl.querySelectorAll('.progress-fill[data-pct]').forEach((el) => {
+    const pct = Number(el.getAttribute('data-pct')) || 0;
+    /** @type {HTMLElement} */ (el).style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  });
 }
 
 // Settings View

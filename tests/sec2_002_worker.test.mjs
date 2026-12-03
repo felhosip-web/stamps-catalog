@@ -361,7 +361,8 @@ test('W01: Main thread has zero sync ZIP decoding/fallback, static module Worker
   assert.equal(/\beval\s*\(/.test(workerSrc), false);
   assert.equal(/new\s+Function\s*\(/.test(workerSrc), false);
   assert.equal(/URL\.createObjectURL/.test(workerSrc), false);
-  assert.equal(workerSrc.includes('https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js'), true);
+  assert.equal(workerSrc.includes('cdn.jsdelivr.net'), false);
+  assert.match(workerSrc, /import\s+\{[^}]*\bUnzip\b[^}]*\}\s+from\s+['"]fflate['"]/);
 
   // Verify PWA service worker & GitHub Pages workflow include zip-worker.js
   assert.equal(swSrc.includes("'./zip-worker.js'"), true);

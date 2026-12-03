@@ -26,16 +26,35 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      - name: Stage static files and inject version
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build production bundle and stage Pages artifact
         shell: bash
         run: |
-          mkdir -p _site
-          cp index.html style.css app.js db.js export.js zip-worker.js version.js manifest.json service-worker.js LICENSE _site/
-          cp -r icons _site/
-          touch _site/.nojekyll
-
           APP_VER="$(date -u +'%Y.%m.%d')-${GITHUB_RUN_NUMBER}"
           echo "Deploying version: ${APP_VER}"
+          APP_VERSION="${APP_VER}" npm run build
+
+          rm -rf _site
+          cp -r dist _site
+          cp LICENSE _site/
+          touch _site/.nojekyll
+
+          # Verify bundled Worker output (built from zip-worker.js with local fflate) is present
+          ls _site/assets/zip-worker-*.js >/dev/null
+          if grep -rn "cdn\.jsdelivr\.net" _site/; then
+            echo "ERROR: External CDN reference found in production build!"
+            exit 1
+          fi
           sed -i "s/__APP_VERSION__/${APP_VER}/g" _site/version.js _site/service-worker.js
 
       - name: Upload artifact

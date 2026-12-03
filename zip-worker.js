@@ -1,4 +1,4 @@
-const FFLATE_CDN_URL = 'https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js';
+import { Unzip, UnzipPassThrough, UnzipInflate } from 'fflate';
 
 export const ZIP_WORKER_PROTOCOL_VERSION = 'belyegtar-zip-worker-v1';
 
@@ -12,22 +12,6 @@ export const ZIP_WORKER_LIMITS = Object.freeze({
 });
 
 export const ZIP_READ_WINDOW_BYTES = 256 * 1024;
-
-/** @type {any} */
-let workerFflatePromise = null;
-
-export async function loadWorkerFflate() {
-  if (!workerFflatePromise) {
-    workerFflatePromise = import(/* @vite-ignore */ FFLATE_CDN_URL).catch((err) => {
-      workerFflatePromise = null;
-      throw new Error(
-        'A ZIP-kezelő (fflate) betöltése sikertelen a feldolgozó szálon. Ellenőrizd az internetkapcsolatot az első használathoz.' +
-          (err && err.message ? ` (${err.message})` : '')
-      );
-    });
-  }
-  return workerFflatePromise;
-}
 
 function formatLimitMiB(bytes) {
   return Math.max(1, Math.round(bytes / (1024 * 1024)));
@@ -207,7 +191,7 @@ export function validateImageMagicBytes(
 }
 
 /**
- * Az fflate@0.8.2 szinkron UnzipPassThrough és UnzipInflate dekódereinek csomagolói:
+ * Az fflate@0.8.3 szinkron UnzipPassThrough és UnzipInflate dekódereinek csomagolói:
  * `terminate()` esetén elengedik a belső dekódert és megakadályozzák a további `_inner.push()` hívásokat.
  * A Worker-szálon belüli futás miatt a főszál `worker.terminate()` hívása ezen felül futás közben is
  * képes megszakítani a dekódolást.
@@ -462,10 +446,12 @@ export async function runZipExtraction({
       );
     }
 
-    const fflate = await loadWorkerFflate();
-    const { TerminableUnzipPassThrough, TerminableUnzipInflate } = createTerminableZipDecoders(fflate);
+    const { TerminableUnzipPassThrough, TerminableUnzipInflate } = createTerminableZipDecoders({
+      UnzipPassThrough,
+      UnzipInflate
+    });
 
-    const unzipper = new fflate.Unzip((file) => {
+    const unzipper = new Unzip((file) => {
       if (abortError) return;
 
       stats.entriesSeen += 1;

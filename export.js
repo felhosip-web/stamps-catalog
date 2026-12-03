@@ -1,3 +1,5 @@
+import * as fflateNamespace from 'fflate';
+import { zipSync } from 'fflate';
 import {
   getAllImages,
   getAllStamps,
@@ -7,25 +9,11 @@ import {
   recordExportSuccess
 } from './db.js';
 
-const FFLATE_CDN_URL = 'https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js';
-
-/** @type {any} */
-let fflateModulePromise = null;
-
 /**
- * Loads fflate from CDN (cached by service worker once fetched).
+ * Returns the locally bundled fflate module (zero external CDN requests).
  */
 export async function loadFflate() {
-  if (!fflateModulePromise) {
-    fflateModulePromise = import(/* @vite-ignore */ FFLATE_CDN_URL).catch((err) => {
-      fflateModulePromise = null;
-      throw new Error(
-        'A ZIP-kezelő (fflate) betöltése sikertelen. Ellenőrizd az internetkapcsolatot az első használathoz.' +
-          (err && err.message ? ` (${err.message})` : '')
-      );
-    });
-  }
-  return fflateModulePromise;
+  return fflateNamespace;
 }
 
 const CSV_HEADERS = [
@@ -287,7 +275,6 @@ export async function exportImagesZipBlob() {
     if (s.uuid) uuidToId.set(s.uuid, s.id);
   }
 
-  const fflate = await loadFflate();
   /** @type {Record<string, Uint8Array>} */
   const files = {};
   /** @type {Set<string>} */
@@ -348,7 +335,7 @@ export async function exportImagesZipBlob() {
     return { blob: null, count: 0 };
   }
 
-  const zipped = fflate.zipSync(files, { level: 0 });
+  const zipped = zipSync(files, { level: 0 });
   const blob = new Blob([zipped], { type: 'application/zip' });
   return { blob, count: fileKeys.length };
 }

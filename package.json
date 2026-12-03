@@ -11,7 +11,7 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "fflate": "^0.8.3",
+    "fflate": "0.8.3",
     "vite": "^8.3.0"
   },
   "devDependencies": {

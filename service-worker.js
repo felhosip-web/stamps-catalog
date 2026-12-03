@@ -73,14 +73,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin assets & whitelisted CDN (fflate, fonts): stale-while-revalidate / cache-first
+  // Same-origin assets & Google Fonts (no external JS/fflate CDN): stale-while-revalidate / cache-first
   const isSameOrigin = url.origin === self.location.origin;
-  const isCdnAsset =
-    url.hostname === 'cdn.jsdelivr.net' ||
+  const isFontCdnAsset =
     url.hostname === 'fonts.googleapis.com' ||
     url.hostname === 'fonts.gstatic.com';
 
-  if (!isSameOrigin && !isCdnAsset) return;
+  if (!isSameOrigin && !isFontCdnAsset) return;
 
   event.respondWith(
     caches.match(request, { cacheName: CACHE_NAME }).then((cached) => {
