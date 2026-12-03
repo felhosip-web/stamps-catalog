@@ -633,11 +633,11 @@ test('7. replaceAll: true import succeeds atomically and updates session meta ev
   assert.equal(all.length, 1);
   assert.equal(all[0].megnevezes, 'Új Csere Bélyeg');
 
-  // Must NOT read stale maxSeq=3 or stale hasChangesSinceExport=false from localStorage!
+  // Monotonic watermark (SEC2-010) keeps maxSeq >= 3 even on replaceAll, while sessionMeta must NOT read stale hasChangesSinceExport=false from localStorage
   const sessionMeta = dbMod.getMeta();
-  assert.equal(sessionMeta.maxSeq, 1);
+  assert.equal(sessionMeta.maxSeq, 3);
   assert.equal(sessionMeta.hasChangesSinceExport, true);
-  assert.equal(await dbMod.previewNextId(), 'B0002');
+  assert.equal(await dbMod.previewNextId(), 'B0004');
 });
 
 // 8. Valódi IndexedDB tx.abort() továbbra is elutasítja a Promise-t és visszagörgeti az adatbázist

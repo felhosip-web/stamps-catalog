@@ -1,7 +1,9 @@
 const DB_NAME = 'BelyegtarDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STAMPS_STORE = 'stamps';
 const IMAGES_STORE = 'images';
+const META_STORE = 'meta';
+const META_SEQUENCE_KEY = 'sequence';
 
 const SETTINGS_KEY = 'belyegtar_settings_v1';
 const META_KEY = 'belyegtar_meta_v1';
@@ -174,9 +176,25 @@ export function generateUuid() {
 }
 
 /**
- * Opens (and upgrades if needed) the IndexedDB database with two stores:
- * "stamps" and "images". Version 2 migrates all records to include a "uuid"
- * field and re-links images via "stampUuid".
+ * Closes any cached IndexedDB connection cleanly (useful for tests/teardown).
+ */
+export async function closeDB() {
+  if (!dbPromise) return;
+  const pending = dbPromise;
+  dbPromise = null;
+  try {
+    const db = await pending;
+    db.close();
+  } catch {
+    // Ignore errors from rejected open requests
+  }
+}
+
+/**
+ * Opens (and upgrades if needed) the IndexedDB database with three stores:
+ * "stamps", "images", and "meta".
+ * Version 2 migrates all records to include a "uuid" field and re-links images via "stampUuid".
+ * Version 3 creates the persistent "meta" store holding the monotonic "maxSeq" watermark.
  * @returns {Promise<IDBDatabase>}
  */
 export function openDB() {
@@ -185,11 +203,23 @@ export function openDB() {
   dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
+    request.onblocked = () => {
+      safeLogStorageWarning('openDB:blocked', DB_NAME, 'VersionChangeBlocked');
+    };
+
     request.onupgradeneeded = (event) => {
       const req = /** @type {IDBOpenDBRequest} */ (event.target);
       const db = req.result;
       const tx = req.transaction;
       if (!tx) return;
+
+      const abortUpgrade = () => {
+        try {
+          tx.abort();
+        } catch {
+          // Upgrade transaction may already be aborting
+        }
+      };
 
       let stampsStore;
       if (!db.objectStoreNames.contains(STAMPS_STORE)) {
@@ -219,56 +249,110 @@ export function openDB() {
         }
       }
 
-      // Migrate v1 records to v2: assign uuid to every stamp and re-key images to stampUuid
-      if (event.oldVersion > 0 && event.oldVersion < 2) {
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: 'key' });
+      }
+      const metaStore = tx.objectStore(META_STORE);
+
+      const seedOrRaiseSequenceWatermark = (stampsList) => {
+        let computedMax = 0;
+        for (const stamp of stampsList || []) {
+          const seq = parseIdSequence(stamp && stamp.id);
+          if (seq > computedMax) computedMax = seq;
+        }
+
+        const metaGetReq = metaStore.get(META_SEQUENCE_KEY);
+        metaGetReq.onsuccess = () => {
+          const existing = metaGetReq.result;
+          const existingSeq = existing ? normalizeSequenceWatermark(existing.maxSeq) : 0;
+          const finalSeq = Math.max(existingSeq, computedMax);
+          const putReq = metaStore.put({
+            key: META_SEQUENCE_KEY,
+            maxSeq: finalSeq,
+            updatedAt: new Date().toISOString()
+          });
+          putReq.onerror = abortUpgrade;
+        };
+        metaGetReq.onerror = abortUpgrade;
+      };
+
+      if (event.oldVersion === 0) {
+        const initPutReq = metaStore.put({
+          key: META_SEQUENCE_KEY,
+          maxSeq: 0,
+          updatedAt: new Date().toISOString()
+        });
+        initPutReq.onerror = abortUpgrade;
+        return;
+      }
+
+      // Migrate v1 -> v3 (UUIDs + sequence watermark) or v2 -> v3 (sequence watermark)
+      if (event.oldVersion > 0 && event.oldVersion < 3) {
         const stampsReq = stampsStore.getAll();
         stampsReq.onsuccess = () => {
           const existingStamps = stampsReq.result || [];
-          /** @type {Map<string, string>} */
-          const idToUuid = new Map();
 
-          for (const stamp of existingStamps) {
-            const uuid = stamp.uuid && String(stamp.uuid).trim() ? String(stamp.uuid).trim() : generateUuid();
-            idToUuid.set(stamp.id, uuid);
-            if (stamp.uuid !== uuid) {
-              stampsStore.put({ ...stamp, uuid });
-            }
-          }
+          if (event.oldVersion < 2) {
+            /** @type {Map<string, string>} */
+            const idToUuid = new Map();
 
-          const imagesReq = imagesStore.getAll();
-          imagesReq.onsuccess = () => {
-            const existingImages = imagesReq.result || [];
-            for (const img of existingImages) {
-              const targetUuid =
-                (img.stampId && idToUuid.get(img.stampId)) ||
-                (img.stampUuid && String(img.stampUuid).trim()) ||
-                null;
-              if (!targetUuid) continue;
-
-              const side = img.side || (String(img.id).endsWith('_back') ? 'back' : 'front');
-              const newId = `${targetUuid}_${side}`;
-
-              if (img.id !== newId) {
-                imagesStore.delete(img.id);
+            for (const stamp of existingStamps) {
+              const uuid = stamp.uuid && String(stamp.uuid).trim() ? String(stamp.uuid).trim() : generateUuid();
+              idToUuid.set(stamp.id, uuid);
+              if (stamp.uuid !== uuid) {
+                stampsStore.put({ ...stamp, uuid });
               }
-              imagesStore.put({
-                ...img,
-                id: newId,
-                stampUuid: targetUuid,
-                side
-              });
             }
-          };
+
+            const imagesReq = imagesStore.getAll();
+            imagesReq.onsuccess = () => {
+              const existingImages = imagesReq.result || [];
+              for (const img of existingImages) {
+                const targetUuid =
+                  (img.stampId && idToUuid.get(img.stampId)) ||
+                  (img.stampUuid && String(img.stampUuid).trim()) ||
+                  null;
+                if (!targetUuid) continue;
+
+                const side = img.side || (String(img.id).endsWith('_back') ? 'back' : 'front');
+                const newId = `${targetUuid}_${side}`;
+
+                if (img.id !== newId) {
+                  imagesStore.delete(img.id);
+                }
+                imagesStore.put({
+                  ...img,
+                  id: newId,
+                  stampUuid: targetUuid,
+                  side
+                });
+              }
+              seedOrRaiseSequenceWatermark(existingStamps);
+            };
+            imagesReq.onerror = abortUpgrade;
+          } else {
+            seedOrRaiseSequenceWatermark(existingStamps);
+          }
         };
+        stampsReq.onerror = abortUpgrade;
       }
     };
 
     request.onsuccess = () => {
       const db = request.result;
       db.onversionchange = () => {
-        db.close();
+        try {
+          db.close();
+        } catch {
+          // Ignore if already closed
+        }
         dbPromise = null;
       };
+      if ('onclose' in db) {
+        db.onclose = () => {
+          dbPromise = null;
+        };
+      }
       resolve(db);
     };
 
@@ -475,43 +559,126 @@ export function shouldShowBackupReminder(stampCount) {
   return false;
 }
 
+export const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
 export const STAMP_ID_PATTERN = /^B\d+$/;
 
+function normalizeSequenceWatermark(value) {
+  const num = Number(value);
+  if (!Number.isSafeInteger(num) || num < 0) return 0;
+  return num;
+}
+
+function nextSafeSequence(currentMaxSeq) {
+  const safeCurrent = normalizeSequenceWatermark(currentMaxSeq);
+  if (safeCurrent >= MAX_SAFE_SEQUENCE) {
+    throw new Error(
+      `Elérte a maximálisan kiosztható biztonságos sorszámhatárt (${MAX_SAFE_SEQUENCE}).`
+    );
+  }
+  return safeCurrent + 1;
+}
+
 export function isValidStampId(id) {
-  return STAMP_ID_PATTERN.test(String(id || '').trim());
+  const trimmed = String(id || '').trim();
+  if (!STAMP_ID_PATTERN.test(trimmed)) return false;
+  const digits = trimmed.slice(1).replace(/^0+/, '') || '0';
+  if (digits.length > 16) return false;
+  const num = Number(digits);
+  return Number.isSafeInteger(num) && num >= 0;
 }
 
 export function parseIdSequence(id) {
   const match = /^B(\d+)$/i.exec(String(id || '').trim());
-  return match ? parseInt(match[1], 10) : 0;
+  if (!match) return 0;
+  const digits = match[1].replace(/^0+/, '') || '0';
+  if (digits.length > 16) return 0;
+  const num = Number(digits);
+  if (!Number.isSafeInteger(num) || num < 0) return 0;
+  return num;
 }
 
 export function formatIdFromSequence(seq) {
-  return `B${String(seq).padStart(4, '0')}`;
+  const safeSeq = normalizeSequenceWatermark(seq);
+  if (!Number.isSafeInteger(safeSeq) || safeSeq <= 0) {
+    throw new Error(`Érvénytelen vagy biztonságos határon kívüli sorszám: ${seq}`);
+  }
+  return `B${String(safeSeq).padStart(4, '0')}`;
 }
 
 /**
- * Computes the next sequential ID preview (B0001, B0002, ...).
+ * Returns the persistent maxSeq watermark stored in IndexedDB (not localStorage).
+ * @returns {Promise<number>}
+ */
+export async function getSequenceWatermark() {
+  const db = await openDB();
+  if (!db.objectStoreNames.contains(META_STORE)) return 0;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([META_STORE], 'readonly');
+    const req = tx.objectStore(META_STORE).get(META_SEQUENCE_KEY);
+    req.onsuccess = () => {
+      const rec = req.result;
+      resolve(rec ? normalizeSequenceWatermark(rec.maxSeq) : 0);
+    };
+    req.onerror = () => reject(req.error || new Error('Nem sikerült beolvasni a sorszám-vízjelet.'));
+  });
+}
+
+/**
+ * Computes the next sequential ID preview (B0001, B0002, ...) strictly from IndexedDB.
  */
 export async function previewNextId() {
   const db = await openDB();
-  const keys = await new Promise((resolve, reject) => {
-    const tx = db.transaction([STAMPS_STORE], 'readonly');
-    const req = tx.objectStore(STAMPS_STORE).getAllKeys();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
+  const storeNames = hasMetaStore ? [STAMPS_STORE, META_STORE] : [STAMPS_STORE];
+
+  const { keys, metaSeq } = await new Promise((resolve, reject) => {
+    const tx = db.transaction(storeNames, 'readonly');
+    const stampsReq = tx.objectStore(STAMPS_STORE).getAllKeys();
+    const metaReq = hasMetaStore ? tx.objectStore(META_STORE).get(META_SEQUENCE_KEY) : null;
+
+    let keysResult = null;
+    let metaResult = 0;
+    let keysDone = false;
+    let metaDone = !metaReq;
+
+    const finishIfReady = () => {
+      if (keysDone && metaDone) {
+        resolve({ keys: keysResult || [], metaSeq: metaResult });
+      }
+    };
+
+    stampsReq.onsuccess = () => {
+      keysResult = stampsReq.result || [];
+      keysDone = true;
+      finishIfReady();
+    };
+    stampsReq.onerror = () => reject(stampsReq.error || new Error('Nem sikerült lekérni az azonosítókat.'));
+
+    if (metaReq) {
+      metaReq.onsuccess = () => {
+        const rec = metaReq.result;
+        metaResult = rec ? normalizeSequenceWatermark(rec.maxSeq) : 0;
+        metaDone = true;
+        finishIfReady();
+      };
+      metaReq.onerror = () => reject(metaReq.error || new Error('Nem sikerült lekérni a sorszám-vízjelet.'));
+    }
+
+    tx.onerror = () => reject(tx.error || new Error('Nem sikerült előkészíteni a következő azonosítót.'));
+    tx.onabort = () => reject(tx.error || new Error('Az azonosító-lekérdezés megszakadt.'));
   });
 
-  let maxNum = getMeta().maxSeq;
+  let maxNum = metaSeq;
   for (const k of keys) {
     const n = parseIdSequence(k);
     if (n > maxNum) maxNum = n;
   }
-  return formatIdFromSequence(maxNum + 1);
+  return formatIdFromSequence(nextSafeSequence(maxNum));
 }
 
 /**
- * Saves a stamp record and its front/back image Blobs inside ONE atomic IndexedDB transaction.
+ * Saves a stamp record, allocates monotonic sequence watermark if new, and stores
+ * front/back image Blobs inside ONE atomic IndexedDB readwrite transaction.
  * @param {Record<string, any>} stampData
  * @param {{ frontAction?: 'keep'|'set'|'delete', frontBlob?: Blob|null, backAction?: 'keep'|'set'|'delete', backBlob?: Blob|null }} imageChanges
  */
@@ -519,14 +686,29 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
   const db = await openDB();
   const isNew = !stampData.id;
   const nowIso = new Date().toISOString();
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
 
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readwrite');
+    const storeNames = hasMetaStore
+      ? [STAMPS_STORE, IMAGES_STORE, META_STORE]
+      : [STAMPS_STORE, IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readwrite');
     const stampsStore = tx.objectStore(STAMPS_STORE);
     const imagesStore = tx.objectStore(IMAGES_STORE);
+    const metaStore = hasMetaStore ? tx.objectStore(META_STORE) : null;
 
     let savedRecord = null;
     let usedSeq = 0;
+    /** @type {Error | null} */
+    let customAbortError = null;
+    const abortWith = (err) => {
+      customAbortError = err instanceof Error ? err : new Error(String(err));
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborting
+      }
+    };
 
     const persistRecordAndImages = (finalId, finalUuid, existingCreated) => {
       savedRecord = {
@@ -580,37 +762,105 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
       }
     };
 
+    const metaReq = metaStore ? metaStore.get(META_SEQUENCE_KEY) : null;
+    let metaExistingRec = null;
+    let metaSeq = 0;
+    let metaReady = !metaReq;
+
     if (isNew) {
       const keysReq = stampsStore.getAllKeys();
-      keysReq.onsuccess = () => {
-        const keys = keysReq.result || [];
-        let maxNum = getMeta().maxSeq;
-        for (const k of keys) {
-          const n = parseIdSequence(k);
-          if (n > maxNum) maxNum = n;
+      let keys = null;
+      let keysReady = false;
+
+      const tryCommitNew = () => {
+        if (!keysReady || !metaReady) return;
+        try {
+          const existingKeys = new Set(keys || []);
+          let maxNum = metaSeq;
+          for (const k of existingKeys) {
+            const n = parseIdSequence(k);
+            if (n > maxNum) maxNum = n;
+          }
+          let newId = '';
+          do {
+            maxNum = nextSafeSequence(maxNum);
+            newId = formatIdFromSequence(maxNum);
+          } while (existingKeys.has(newId));
+
+          usedSeq = maxNum;
+          if (metaStore) {
+            metaStore.put({
+              key: META_SEQUENCE_KEY,
+              maxSeq: usedSeq,
+              updatedAt: nowIso
+            });
+          }
+
+          const newUuid = stampData.uuid ? String(stampData.uuid).trim() : generateUuid();
+          persistRecordAndImages(newId, newUuid, nowIso);
+        } catch (err) {
+          abortWith(err);
         }
-        usedSeq = maxNum + 1;
-        const newId = formatIdFromSequence(usedSeq);
-        const newUuid = stampData.uuid ? String(stampData.uuid).trim() : generateUuid();
-        persistRecordAndImages(newId, newUuid, nowIso);
       };
-      keysReq.onerror = () => {
-        tx.abort();
+
+      keysReq.onsuccess = () => {
+        keys = keysReq.result || [];
+        keysReady = true;
+        tryCommitNew();
       };
+      keysReq.onerror = () => abortWith(keysReq.error || new Error('Nem sikerült lekérni a bélyegkulcsokat.'));
+
+      if (metaReq) {
+        metaReq.onsuccess = () => {
+          metaExistingRec = metaReq.result || null;
+          metaSeq = metaExistingRec ? normalizeSequenceWatermark(metaExistingRec.maxSeq) : 0;
+          metaReady = true;
+          tryCommitNew();
+        };
+        metaReq.onerror = () => abortWith(metaReq.error || new Error('Nem sikerült olvasni a sorszám-vízjelet.'));
+      }
     } else {
       const existingReq = stampsStore.get(stampData.id);
+      let existing = undefined;
+      let existingReady = false;
+
+      const tryCommitUpdate = () => {
+        if (!existingReady || !metaReady) return;
+        try {
+          usedSeq = Math.max(metaSeq, parseIdSequence(stampData.id));
+          if (metaStore && (!metaExistingRec || metaSeq < usedSeq)) {
+            metaStore.put({
+              key: META_SEQUENCE_KEY,
+              maxSeq: usedSeq,
+              updatedAt: nowIso
+            });
+          }
+          const finalUuid =
+            (existing && existing.uuid) ||
+            (stampData.uuid && String(stampData.uuid).trim()) ||
+            generateUuid();
+          persistRecordAndImages(stampData.id, finalUuid, existing ? existing.letrehozva : stampData.letrehozva);
+        } catch (err) {
+          abortWith(err);
+        }
+      };
+
       existingReq.onsuccess = () => {
-        const existing = existingReq.result;
-        usedSeq = Math.max(getMeta().maxSeq, parseIdSequence(stampData.id));
-        const finalUuid =
-          (existing && existing.uuid) ||
-          (stampData.uuid && String(stampData.uuid).trim()) ||
-          generateUuid();
-        persistRecordAndImages(stampData.id, finalUuid, existing ? existing.letrehozva : stampData.letrehozva);
+        existing = existingReq.result;
+        existingReady = true;
+        tryCommitUpdate();
       };
-      existingReq.onerror = () => {
-        tx.abort();
-      };
+      existingReq.onerror = () => abortWith(existingReq.error || new Error('Nem sikerült lekérni a bélyegrekordot.'));
+
+      if (metaReq) {
+        metaReq.onsuccess = () => {
+          metaExistingRec = metaReq.result || null;
+          metaSeq = metaExistingRec ? normalizeSequenceWatermark(metaExistingRec.maxSeq) : 0;
+          metaReady = true;
+          tryCommitUpdate();
+        };
+        metaReq.onerror = () => abortWith(metaReq.error || new Error('Nem sikerült olvasni a sorszám-vízjelet.'));
+      }
     }
 
     tx.oncomplete = () => {
@@ -621,23 +871,54 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
       }
       resolve(savedRecord);
     };
-    tx.onerror = () => reject(tx.error || new Error('Sikertelen mentés az adatbázisba.'));
-    tx.onabort = () => reject(tx.error || new Error('A mentési tranzakció megszakadt.'));
+    tx.onerror = () => reject(customAbortError || tx.error || new Error('Sikertelen mentés az adatbázisba.'));
+    tx.onabort = () => reject(customAbortError || tx.error || new Error('A mentési tranzakció megszakadt.'));
   });
 }
 
 /**
  * Deletes a stamp and all associated image Blobs in ONE atomic IndexedDB transaction.
+ * Never lowers the persistent maxSeq watermark.
  * @param {string} stampId
  * @param {string | null} [stampUuid]
  */
 export async function deleteStampWithImages(stampId, stampUuid = null) {
   const db = await openDB();
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
 
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readwrite');
+    const storeNames = hasMetaStore
+      ? [STAMPS_STORE, IMAGES_STORE, META_STORE]
+      : [STAMPS_STORE, IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readwrite');
     const stampsStore = tx.objectStore(STAMPS_STORE);
     const imagesStore = tx.objectStore(IMAGES_STORE);
+    const metaStore = hasMetaStore ? tx.objectStore(META_STORE) : null;
+
+    let preservedMaxSeq = parseIdSequence(stampId);
+
+    if (metaStore) {
+      const metaReq = metaStore.get(META_SEQUENCE_KEY);
+      metaReq.onsuccess = () => {
+        const rec = metaReq.result;
+        const currentSeq = rec ? normalizeSequenceWatermark(rec.maxSeq) : 0;
+        preservedMaxSeq = Math.max(currentSeq, parseIdSequence(stampId));
+        if (!rec || currentSeq < preservedMaxSeq) {
+          metaStore.put({
+            key: META_SEQUENCE_KEY,
+            maxSeq: preservedMaxSeq,
+            updatedAt: new Date().toISOString()
+          });
+        }
+      };
+      metaReq.onerror = () => {
+        try {
+          tx.abort();
+        } catch {
+          // Ignore
+        }
+      };
+    }
 
     const performDelete = (resolvedUuid) => {
       stampsStore.delete(stampId);
@@ -675,7 +956,7 @@ export async function deleteStampWithImages(stampId, stampUuid = null) {
 
     tx.oncomplete = () => {
       try {
-        recordDataChange(parseIdSequence(stampId));
+        recordDataChange(preservedMaxSeq);
       } catch (metaErr) {
         recordStorageFailure('write', 'deleteStampWithImages:oncomplete', META_KEY, metaErr);
       }
@@ -908,7 +1189,8 @@ export async function getAllImages() {
 }
 
 /**
- * Imports records and images in ONE atomic transaction.
+ * Imports records and images in ONE atomic transaction while preserving and
+ * monotonically advancing the persistent maxSeq watermark in IndexedDB.
  * Preserves existing stable UUIDs on displayed ID matches, keeps byUuid/byId
  * strictly synchronized, handles front/back images independently, and aborts
  * cleanly on conflicting cross-record identifiers.
@@ -918,11 +1200,16 @@ export async function getAllImages() {
 export async function importBatchInTransaction(items, options = {}) {
   const db = await openDB();
   const replaceAll = Boolean(options.replaceAll);
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
 
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readwrite');
+    const storeNames = hasMetaStore
+      ? [STAMPS_STORE, IMAGES_STORE, META_STORE]
+      : [STAMPS_STORE, IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readwrite');
     const stampsStore = tx.objectStore(STAMPS_STORE);
     const imagesStore = tx.objectStore(IMAGES_STORE);
+    const metaStore = hasMetaStore ? tx.objectStore(META_STORE) : null;
 
     /** @type {Error | null} */
     let customAbortError = null;
@@ -935,16 +1222,11 @@ export async function importBatchInTransaction(items, options = {}) {
       }
     };
 
-    if (replaceAll) {
-      stampsStore.clear();
-      imagesStore.clear();
-    }
-
     const getImageSide = (img) => (img && (img.side === 'back' || String(img.id).endsWith('_back')) ? 'back' : 'front');
 
-    const processBatch = (existingStamps, existingImages) => {
+    const processBatch = (existingStamps, existingImages, metaExistingRec, historicalMaxSeq) => {
       try {
-        let maxNum = replaceAll ? 0 : getMeta().maxSeq;
+        let maxNum = historicalMaxSeq;
 
         /** @type {Map<string, any>} */
         const byId = new Map();
@@ -1117,7 +1399,7 @@ export async function importBatchInTransaction(items, options = {}) {
               id = matchedById.id;
             } else if (!id) {
               do {
-                maxNum += 1;
+                maxNum = nextSafeSequence(maxNum);
                 id = formatIdFromSequence(maxNum);
               } while (byId.has(id));
             }
@@ -1221,13 +1503,23 @@ export async function importBatchInTransaction(items, options = {}) {
           }
         }
 
+        const finalMaxSeq = Math.max(historicalMaxSeq, maxNum);
+        const existingMetaSeq = metaExistingRec ? normalizeSequenceWatermark(metaExistingRec.maxSeq) : 0;
+        if (metaStore && (!metaExistingRec || existingMetaSeq < finalMaxSeq)) {
+          metaStore.put({
+            key: META_SEQUENCE_KEY,
+            maxSeq: finalMaxSeq,
+            updatedAt: nowIso
+          });
+        }
+
         tx.oncomplete = () => {
           try {
             if (replaceAll) {
               const now = Date.now();
               saveMeta(
                 {
-                  maxSeq: maxNum,
+                  maxSeq: finalMaxSeq,
                   lastExportAt: getMeta().lastExportAt,
                   lastModifiedAt: now,
                   firstChangeSinceExportAt: now,
@@ -1236,7 +1528,7 @@ export async function importBatchInTransaction(items, options = {}) {
                 'importBatchInTransaction:replaceAll'
               );
             } else {
-              recordDataChange(maxNum);
+              recordDataChange(finalMaxSeq);
             }
           } catch (metaErr) {
             recordStorageFailure('write', 'importBatchInTransaction:oncomplete', META_KEY, metaErr);
@@ -1249,20 +1541,60 @@ export async function importBatchInTransaction(items, options = {}) {
     };
 
     const existingReq = stampsStore.getAll();
-    existingReq.onsuccess = () => {
-      if (replaceAll) {
-        processBatch([], []);
-        return;
+    const metaReq = metaStore ? metaStore.get(META_SEQUENCE_KEY) : null;
+    const existingImagesReq = replaceAll ? null : imagesStore.getAll();
+
+    let stampsList = null;
+    let imagesList = [];
+    let metaExistingRec = null;
+    let stampsDone = false;
+    let imagesDone = !existingImagesReq;
+    let metaDone = !metaReq;
+
+    const tryStartBatch = () => {
+      if (!stampsDone || !imagesDone || !metaDone) return;
+      let historicalMaxSeq = metaExistingRec ? normalizeSequenceWatermark(metaExistingRec.maxSeq) : 0;
+      for (const s of stampsList || []) {
+        const n = parseIdSequence(s && s.id);
+        if (n > historicalMaxSeq) historicalMaxSeq = n;
       }
-      const existingImagesReq = imagesStore.getAll();
+
+      if (replaceAll) {
+        stampsStore.clear();
+        imagesStore.clear();
+        processBatch([], [], metaExistingRec, historicalMaxSeq);
+      } else {
+        processBatch(stampsList || [], imagesList || [], metaExistingRec, historicalMaxSeq);
+      }
+    };
+
+    existingReq.onsuccess = () => {
+      stampsList = existingReq.result || [];
+      stampsDone = true;
+      tryStartBatch();
+    };
+    existingReq.onerror = () => abortWith(existingReq.error || new Error('Bélyegadatok olvasása sikertelen.'));
+
+    if (existingImagesReq) {
       existingImagesReq.onsuccess = () => {
-        processBatch(existingReq.result || [], existingImagesReq.result || []);
+        imagesList = existingImagesReq.result || [];
+        imagesDone = true;
+        tryStartBatch();
       };
       existingImagesReq.onerror = () =>
         abortWith(existingImagesReq.error || new Error('Képadatok olvasása sikertelen.'));
-    };
+    }
 
-    existingReq.onerror = () => abortWith(existingReq.error || new Error('Bélyegadatok olvasása sikertelen.'));
+    if (metaReq) {
+      metaReq.onsuccess = () => {
+        metaExistingRec = metaReq.result || null;
+        metaDone = true;
+        tryStartBatch();
+      };
+      metaReq.onerror = () =>
+        abortWith(metaReq.error || new Error('A sorszám-vízjel olvasása sikertelen.'));
+    }
+
     tx.onerror = () => reject(customAbortError || tx.error || new Error('Sikertelen importálás.'));
     tx.onabort = () => reject(customAbortError || tx.error || new Error('Az importálási tranzakció megszakadt.'));
   });
