@@ -28,6 +28,139 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** @type {Promise<IDBDatabase> | null} */
 let dbPromise = null;
 
+/** @type {{ types: string[], conditions: string[], reminderDays: number } | null} */
+let inMemorySettings = null;
+/** @type {{ maxSeq: number, lastExportAt: number | null, lastModifiedAt: number | null, firstChangeSinceExportAt: number | null, hasChangesSinceExport: boolean } | null} */
+let inMemoryMeta = null;
+
+const storageDiagnostics = {
+  metaWriteFailed: false,
+  settingsWriteFailed: false,
+  lastMetaError: /** @type {{ operation: string, key: string, errorName: string, timestamp: number } | null} */ (null),
+  lastSettingsError: /** @type {{ operation: string, key: string, errorName: string, timestamp: number } | null} */ (null),
+  lastReadError: /** @type {{ operation: string, key: string, errorName: string, timestamp: number } | null} */ (null)
+};
+
+function classifyStorageError(err) {
+  if (!err) return 'StorageError';
+  const name = typeof err.name === 'string' ? err.name : '';
+  const code = typeof err.code === 'number' ? err.code : 0;
+  if (
+    name === 'QuotaExceededError' ||
+    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    code === 22 ||
+    code === 1014
+  ) {
+    return 'QuotaExceededError';
+  }
+  if (name === 'SecurityError' || code === 18) {
+    return 'SecurityError';
+  }
+  return name || 'StorageError';
+}
+
+function safeLogStorageWarning(operation, key, errorName) {
+  try {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(`[Bélyegtár][localStorage] ${operation} (${key}) sikertelen: ${errorName}`);
+    }
+  } catch {
+    // Diagnostics must never throw even if console is restricted
+  }
+}
+
+function recordStorageFailure(kind, operation, key, err) {
+  const errorName = classifyStorageError(err);
+  const entry = {
+    operation: String(operation || 'unknown'),
+    key: String(key || ''),
+    errorName,
+    timestamp: Date.now()
+  };
+
+  if (kind === 'read') {
+    storageDiagnostics.lastReadError = entry;
+  } else if (key === SETTINGS_KEY) {
+    storageDiagnostics.settingsWriteFailed = true;
+    storageDiagnostics.lastSettingsError = entry;
+  } else {
+    storageDiagnostics.metaWriteFailed = true;
+    storageDiagnostics.lastMetaError = entry;
+  }
+
+  safeLogStorageWarning(entry.operation, entry.key, errorName);
+  return errorName;
+}
+
+function getStorageHandle() {
+  try {
+    if (typeof globalThis !== 'undefined' && globalThis.localStorage) {
+      return { storage: globalThis.localStorage, error: null };
+    }
+    return { storage: null, error: new Error('localStorage unavailable') };
+  } catch (err) {
+    return { storage: null, error: err };
+  }
+}
+
+function safeLocalStorageGet(key, operation) {
+  const { storage, error } = getStorageHandle();
+  if (!storage) {
+    const errorName = recordStorageFailure('read', operation, key, error);
+    return { ok: false, value: null, errorName };
+  }
+  try {
+    const value = storage.getItem(key);
+    return { ok: true, value, errorName: null };
+  } catch (err) {
+    const errorName = recordStorageFailure('read', operation, key, err);
+    return { ok: false, value: null, errorName };
+  }
+}
+
+function safeLocalStorageSet(key, serializedValue, operation) {
+  const { storage, error } = getStorageHandle();
+  if (!storage) {
+    const errorName = recordStorageFailure('write', operation, key, error);
+    return { ok: false, errorName };
+  }
+  try {
+    storage.setItem(key, serializedValue);
+    if (key === SETTINGS_KEY) {
+      storageDiagnostics.settingsWriteFailed = false;
+      storageDiagnostics.lastSettingsError = null;
+    } else if (key === META_KEY) {
+      storageDiagnostics.metaWriteFailed = false;
+      storageDiagnostics.lastMetaError = null;
+    }
+    return { ok: true, errorName: null };
+  } catch (err) {
+    const errorName = recordStorageFailure('write', operation, key, err);
+    return { ok: false, errorName };
+  }
+}
+
+export function getStorageDiagnostics() {
+  return {
+    metaWriteFailed: storageDiagnostics.metaWriteFailed,
+    settingsWriteFailed: storageDiagnostics.settingsWriteFailed,
+    hasError: storageDiagnostics.metaWriteFailed || storageDiagnostics.settingsWriteFailed,
+    lastMetaError: storageDiagnostics.lastMetaError ? { ...storageDiagnostics.lastMetaError } : null,
+    lastSettingsError: storageDiagnostics.lastSettingsError ? { ...storageDiagnostics.lastSettingsError } : null,
+    lastReadError: storageDiagnostics.lastReadError ? { ...storageDiagnostics.lastReadError } : null
+  };
+}
+
+export function resetStorageDiagnosticsForTests() {
+  inMemorySettings = null;
+  inMemoryMeta = null;
+  storageDiagnostics.metaWriteFailed = false;
+  storageDiagnostics.settingsWriteFailed = false;
+  storageDiagnostics.lastMetaError = null;
+  storageDiagnostics.lastSettingsError = null;
+  storageDiagnostics.lastReadError = null;
+}
+
 export function generateUuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -187,20 +320,7 @@ function normalizeReminderDays(value) {
   return Math.floor(num);
 }
 
-export function getSettings() {
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        types: Array.isArray(parsed.types) && parsed.types.length > 0 ? parsed.types : [...DEFAULT_TYPES],
-        conditions: Array.isArray(parsed.conditions) && parsed.conditions.length > 0 ? parsed.conditions : [...DEFAULT_CONDITIONS],
-        reminderDays: normalizeReminderDays(parsed.reminderDays)
-      };
-    }
-  } catch {
-    // fallback to defaults
-  }
+function createDefaultSettings() {
   return {
     types: [...DEFAULT_TYPES],
     conditions: [...DEFAULT_CONDITIONS],
@@ -208,32 +328,57 @@ export function getSettings() {
   };
 }
 
-export function saveSettings(settings) {
-  const clean = {
-    types: Array.isArray(settings.types) && settings.types.length > 0 ? settings.types : [...DEFAULT_TYPES],
-    conditions: Array.isArray(settings.conditions) && settings.conditions.length > 0 ? settings.conditions : [...DEFAULT_CONDITIONS],
-    reminderDays: normalizeReminderDays(settings.reminderDays)
+function cloneSettings(settings) {
+  return {
+    types: [...settings.types],
+    conditions: [...settings.conditions],
+    reminderDays: settings.reminderDays
   };
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(clean));
+}
+
+function normalizeSettings(parsed) {
+  if (!parsed || typeof parsed !== 'object') return createDefaultSettings();
+  return {
+    types: Array.isArray(parsed.types) && parsed.types.length > 0 ? [...parsed.types] : [...DEFAULT_TYPES],
+    conditions: Array.isArray(parsed.conditions) && parsed.conditions.length > 0 ? [...parsed.conditions] : [...DEFAULT_CONDITIONS],
+    reminderDays: normalizeReminderDays(parsed.reminderDays)
+  };
+}
+
+export function getSettings() {
+  if (storageDiagnostics.settingsWriteFailed && inMemorySettings) {
+    return cloneSettings(inMemorySettings);
+  }
+
+  const readRes = safeLocalStorageGet(SETTINGS_KEY, 'getSettings');
+  if (!readRes.ok) {
+    return inMemorySettings ? cloneSettings(inMemorySettings) : createDefaultSettings();
+  }
+
+  if (readRes.value) {
+    try {
+      const parsed = JSON.parse(readRes.value);
+      const normalized = normalizeSettings(parsed);
+      inMemorySettings = cloneSettings(normalized);
+      return normalized;
+    } catch (err) {
+      recordStorageFailure('read', 'getSettings:parse', SETTINGS_KEY, err);
+    }
+  } else {
+    inMemorySettings = null;
+  }
+
+  return createDefaultSettings();
+}
+
+export function saveSettings(settings) {
+  const clean = normalizeSettings(settings);
+  inMemorySettings = cloneSettings(clean);
+  safeLocalStorageSet(SETTINGS_KEY, JSON.stringify(clean), 'saveSettings');
   return clean;
 }
 
-export function getMeta() {
-  try {
-    const raw = localStorage.getItem(META_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        maxSeq: Number(parsed.maxSeq) || 0,
-        lastExportAt: parsed.lastExportAt ? Number(parsed.lastExportAt) : null,
-        lastModifiedAt: parsed.lastModifiedAt ? Number(parsed.lastModifiedAt) : null,
-        firstChangeSinceExportAt: parsed.firstChangeSinceExportAt ? Number(parsed.firstChangeSinceExportAt) : null,
-        hasChangesSinceExport: Boolean(parsed.hasChangesSinceExport)
-      };
-    }
-  } catch {
-    // ignore
-  }
+function createDefaultMeta() {
   return {
     maxSeq: 0,
     lastExportAt: null,
@@ -243,8 +388,52 @@ export function getMeta() {
   };
 }
 
-function saveMeta(meta) {
-  localStorage.setItem(META_KEY, JSON.stringify(meta));
+function normalizeMeta(parsed) {
+  if (!parsed || typeof parsed !== 'object') return createDefaultMeta();
+  return {
+    maxSeq: Number(parsed.maxSeq) || 0,
+    lastExportAt: parsed.lastExportAt ? Number(parsed.lastExportAt) : null,
+    lastModifiedAt: parsed.lastModifiedAt ? Number(parsed.lastModifiedAt) : null,
+    firstChangeSinceExportAt: parsed.firstChangeSinceExportAt ? Number(parsed.firstChangeSinceExportAt) : null,
+    hasChangesSinceExport: Boolean(parsed.hasChangesSinceExport)
+  };
+}
+
+export function getMeta() {
+  if (storageDiagnostics.metaWriteFailed && inMemoryMeta) {
+    return { ...inMemoryMeta };
+  }
+
+  const readRes = safeLocalStorageGet(META_KEY, 'getMeta');
+  if (!readRes.ok) {
+    return inMemoryMeta ? { ...inMemoryMeta } : createDefaultMeta();
+  }
+
+  if (readRes.value) {
+    try {
+      const parsed = JSON.parse(readRes.value);
+      const normalized = normalizeMeta(parsed);
+      inMemoryMeta = { ...normalized };
+      return normalized;
+    } catch (err) {
+      recordStorageFailure('read', 'getMeta:parse', META_KEY, err);
+    }
+  } else {
+    inMemoryMeta = null;
+  }
+
+  return createDefaultMeta();
+}
+
+function saveMeta(meta, operation = 'saveMeta') {
+  const normalized = normalizeMeta(meta);
+  inMemoryMeta = { ...normalized };
+  const writeRes = safeLocalStorageSet(META_KEY, JSON.stringify(normalized), operation);
+  return {
+    ok: writeRes.ok,
+    meta: { ...normalized },
+    errorName: writeRes.errorName
+  };
 }
 
 export function recordDataChange(maxSeqSeen = 0) {
@@ -256,7 +445,7 @@ export function recordDataChange(maxSeqSeen = 0) {
     meta.firstChangeSinceExportAt = now;
   }
   meta.hasChangesSinceExport = true;
-  saveMeta(meta);
+  return saveMeta(meta, 'recordDataChange');
 }
 
 export function recordExportSuccess() {
@@ -264,7 +453,7 @@ export function recordExportSuccess() {
   meta.lastExportAt = Date.now();
   meta.hasChangesSinceExport = false;
   meta.firstChangeSinceExportAt = null;
-  saveMeta(meta);
+  return saveMeta(meta, 'recordExportSuccess');
 }
 
 export function shouldShowBackupReminder(stampCount) {
@@ -425,7 +614,11 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
     }
 
     tx.oncomplete = () => {
-      recordDataChange(usedSeq);
+      try {
+        recordDataChange(usedSeq);
+      } catch (metaErr) {
+        recordStorageFailure('write', 'saveStampWithImages:oncomplete', META_KEY, metaErr);
+      }
       resolve(savedRecord);
     };
     tx.onerror = () => reject(tx.error || new Error('Sikertelen mentés az adatbázisba.'));
@@ -481,7 +674,11 @@ export async function deleteStampWithImages(stampId, stampUuid = null) {
     }
 
     tx.oncomplete = () => {
-      recordDataChange(parseIdSequence(stampId));
+      try {
+        recordDataChange(parseIdSequence(stampId));
+      } catch (metaErr) {
+        recordStorageFailure('write', 'deleteStampWithImages:oncomplete', META_KEY, metaErr);
+      }
       resolve();
     };
     tx.onerror = () => reject(tx.error || new Error('Sikertelen törlés.'));
@@ -1025,16 +1222,24 @@ export async function importBatchInTransaction(items, options = {}) {
         }
 
         tx.oncomplete = () => {
-          if (replaceAll) {
-            saveMeta({
-              maxSeq: maxNum,
-              lastExportAt: getMeta().lastExportAt,
-              lastModifiedAt: Date.now(),
-              firstChangeSinceExportAt: Date.now(),
-              hasChangesSinceExport: true
-            });
-          } else {
-            recordDataChange(maxNum);
+          try {
+            if (replaceAll) {
+              const now = Date.now();
+              saveMeta(
+                {
+                  maxSeq: maxNum,
+                  lastExportAt: getMeta().lastExportAt,
+                  lastModifiedAt: now,
+                  firstChangeSinceExportAt: now,
+                  hasChangesSinceExport: true
+                },
+                'importBatchInTransaction:replaceAll'
+              );
+            } else {
+              recordDataChange(maxNum);
+            }
+          } catch (metaErr) {
+            recordStorageFailure('write', 'importBatchInTransaction:oncomplete', META_KEY, metaErr);
           }
           resolve({ importedCount, imageCount });
         };
