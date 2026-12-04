@@ -1,16 +1,22 @@
 import {
   DEFAULT_CONDITIONS,
   DEFAULT_TYPES,
+  countStamps,
   deleteStampWithImages,
-  getAllImages,
-  getAllStamps,
+  fetchDirectModifiedPage,
+  getCollectionSummary,
+  getFilterFacets,
   getImagesForStamp,
   getMeta,
+  getSeriesGroupsSummary,
+  getSeriesItemsPage,
   getSettings,
+  getStampById,
+  getStampsByIds,
   getThumbnailBlob,
   openDB,
-  parseIdSequence,
   previewNextId,
+  queryMatchedStampIds,
   requestPersistentStorage,
   saveSettings,
   saveStampWithImages,
@@ -21,6 +27,12 @@ import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const SEARCH_DEBOUNCE_MS = 150;
+const SERIES_PAGE_SIZE = 50;
+const MAX_STAMP_CACHE = 300;
+const MAX_THUMB_CACHE = 80;
+const VGRID_OVERSCAN_ROWS = 3;
+const DIRECT_FETCH_MIN_CHUNK = 60;
 
 function getDisplayVersion() {
   return !APP_VERSION || APP_VERSION === VERSION_PLACEHOLDER ? 'fejlesztői verzió' : APP_VERSION;
@@ -29,7 +41,17 @@ function getDisplayVersion() {
 const state = {
   activeView: 'list', // 'list' | 'form' | 'summary' | 'settings'
   listMode: 'items', // 'items' | 'series'
-  stamps: /** @type {Array<Record<string, any>>} */ ([]),
+  totalCatalogCount: 0,
+  facets: {
+    types: /** @type {string[]} */ ([]),
+    conditions: /** @type {string[]} */ ([]),
+    series: /** @type {string[]} */ ([])
+  },
+  matchedIds: /** @type {string[] | null} */ (null), // null when using direct cursor mode
+  matchedTotalCount: 0,
+  matchedTotalPieces: /** @type {number | null} */ (null),
+  seriesGroups: /** @type {Array<{ key: string, displayName: string, count: number, totalDb: number, yearSpan: string }>} */ ([]),
+  seriesLoadedPages: /** @type {Map<string, { total: number, items: Array<Record<string, any>>, loading: boolean }>} */ (new Map()),
   settings: getSettings(),
   storageStatus: { supported: false, persisted: false, usage: 0, quota: 0 },
   search: '',
@@ -41,17 +63,18 @@ const state = {
   reminderDismissed: false,
 
   // Form state
-  editingId: /** @type {string|null} */ (null),
-  editingCreatedAt: /** @type {string|null} */ (null),
-  frontAction: /** @type {'keep'|'set'|'delete'} */ ('keep'),
-  frontBlob: /** @type {Blob|null} */ (null),
-  frontPreviewUrl: /** @type {string|null} */ (null),
-  backAction: /** @type {'keep'|'set'|'delete'} */ ('keep'),
-  backBlob: /** @type {Blob|null} */ (null),
-  backPreviewUrl: /** @type {string|null} */ (null),
+  editingId: /** @type {string | null} */ (null),
+  editingCreatedAt: /** @type {string | null} */ (null),
+  frontAction: /** @type {'keep' | 'set' | 'delete'} */ ('keep'),
+  frontBlob: /** @type {Blob | null} */ (null),
+  frontPreviewUrl: /** @type {string | null} */ (null),
+  backAction: /** @type {'keep' | 'set' | 'delete'} */ ('keep'),
+  backBlob: /** @type {Blob | null} */ (null),
+  backPreviewUrl: /** @type {string | null} */ (null),
 
   // Detail modal state
-  detailStampId: /** @type {string|null} */ (null),
+  detailStampId: /** @type {string | null} */ (null),
+  detailStamp: /** @type {Record<string, any> | null} */ (null),
   detailObjectUrls: /** @type {string[]} */ ([]),
 
   // PWA install & update state
@@ -64,17 +87,102 @@ const state = {
   userRequestedReload: false,
   controllerChangedPendingReload: false,
   refreshing: false,
-  formDirty: false
+  formDirty: false,
+
+  // Query concurrency guards
+  listQueryToken: 0,
+  activeListAbort: /** @type {AbortController | null} */ (null),
+  searchDebounceTimer: /** @type {number | null} */ (null),
+  summaryAbort: /** @type {AbortController | null} */ (null)
 };
 
+// Bounded LRU Stamp Cache (max 300 records)
+/** @type {Map<string, Record<string, any>>} */
+const stampCache = new Map();
+/** @type {Map<number, string>} */
+const directIndexToId = new Map();
+/** @type {Set<string>} */
+const directIndexInFlight = new Set();
+
+function getCachedStamp(id) {
+  if (!id || !stampCache.has(id)) return null;
+  const val = stampCache.get(id);
+  stampCache.delete(id);
+  stampCache.set(id, val);
+  return val;
+}
+
+function setCachedStamp(stamp) {
+  if (!stamp || !stamp.id) return;
+  if (stampCache.has(stamp.id)) {
+    stampCache.delete(stamp.id);
+  }
+  stampCache.set(stamp.id, stamp);
+  while (stampCache.size > MAX_STAMP_CACHE) {
+    const oldestKey = stampCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    stampCache.delete(oldestKey);
+  }
+}
+
+function clearStampCaches() {
+  stampCache.clear();
+  directIndexToId.clear();
+  directIndexInFlight.clear();
+}
+
+async function getCachedOrFetchStampById(stampId) {
+  if (!stampId) return null;
+  const cached = getCachedStamp(stampId);
+  if (cached) return cached;
+  const fresh = await getStampById(stampId);
+  if (fresh) setCachedStamp(fresh);
+  return fresh;
+}
+
+// Bounded LRU Thumbnail ObjectURL Cache (max 80 URLs)
 /** @type {Map<string, string | null>} */
 const thumbUrlCache = new Map();
-/** @type {IntersectionObserver | null} */
-let thumbObserver = null;
+/** @type {Map<string, Promise<string | null>>} */
+const thumbInFlight = new Map();
+
+// Virtual Grid Runtime State
+const vgrid = {
+  initialized: false,
+  /** @type {HTMLElement | null} */
+  hostEl: null,
+  /** @type {HTMLElement | null} */
+  spacerEl: null,
+  /** @type {HTMLElement | null} */
+  windowEl: null,
+  /** @type {Map<string, HTMLElement>} */
+  mountedCards: new Map(),
+  /** @type {ResizeObserver | null} */
+  resizeObserver: null,
+  rafPending: false,
+  hydratingRange: false,
+  pendingHydrationRange: /** @type {{ startIdx: number, endIdx: number } | null} */ (null),
+  geom: {
+    cols: 1,
+    gap: 10,
+    cardH: 108,
+    rowPitch: 118
+  },
+  anchorIndex: 0,
+  anchorRemainder: 0,
+  focusedIndex: /** @type {number | null} */ (null),
+  renderedStartIdx: -1,
+  renderedEndIdx: -1
+};
+
 /** @type {number | null} */
 let toastTimer = null;
 /** @type {((confirmed: boolean) => void) | null} */
 let confirmResolver = null;
+
+// Modal Focus Trap & Stack
+/** @type {Array<{ modalId: string, returnFocusEl: HTMLElement | null, onClose?: () => void }>} */
+const modalStack = [];
 
 // DOM helpers
 const $ = (id) => document.getElementById(id);
@@ -123,33 +231,151 @@ function showToast(message) {
   }, 3200);
 }
 
+// Accessible Modal Management (Focus Trap + Escape Stack + Return Focus)
+function getModalFocusableElements(modalEl) {
+  if (!modalEl) return [];
+  const selector =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(modalEl.querySelectorAll(selector)).filter((el) => {
+    const htmlEl = /** @type {HTMLElement} */ (el);
+    if (htmlEl.closest('[hidden]')) return false;
+    const style = window.getComputedStyle(htmlEl);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
+
+function openManagedModal(modalId, initialFocusId = null, onClose = undefined) {
+  const modalEl = $(modalId);
+  if (!modalEl) return;
+
+  const existingIdx = modalStack.findIndex((entry) => entry.modalId === modalId);
+  if (existingIdx !== -1) {
+    modalStack.splice(existingIdx, 1);
+  }
+
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modalStack.push({
+    modalId,
+    returnFocusEl: activeEl,
+    onClose
+  });
+
+  modalEl.hidden = false;
+
+  window.requestAnimationFrame(() => {
+    if (modalEl.hidden) return;
+    const target = initialFocusId ? $(initialFocusId) : null;
+    if (target && !target.hasAttribute('disabled') && !target.closest('[hidden]')) {
+      target.focus({ preventScroll: true });
+      return;
+    }
+    const focusables = getModalFocusableElements(modalEl);
+    if (focusables.length > 0) {
+      focusables[0].focus({ preventScroll: true });
+    }
+  });
+}
+
+function closeManagedModal(modalId, options = {}) {
+  const { restoreFocus = true, fallbackFocusEl = null } = options;
+  const modalEl = $(modalId);
+  const idx = modalStack.findIndex((entry) => entry.modalId === modalId);
+  const frame = idx !== -1 ? modalStack.splice(idx, 1)[0] : null;
+
+  if (modalEl) {
+    modalEl.hidden = true;
+  }
+
+  if (frame?.onClose) {
+    frame.onClose();
+  }
+
+  if (!restoreFocus) return;
+
+  const candidate = frame?.returnFocusEl || fallbackFocusEl;
+  if (candidate && candidate.isConnected && !candidate.closest('[hidden]')) {
+    candidate.focus({ preventScroll: true });
+    return;
+  }
+
+  if (fallbackFocusEl && fallbackFocusEl.isConnected && !fallbackFocusEl.closest('[hidden]')) {
+    fallbackFocusEl.focus({ preventScroll: true });
+  }
+}
+
 function askConfirmation(message, okLabel = 'Törlés', title = 'Megerősítés') {
   return new Promise((resolve) => {
     confirmResolver = resolve;
     $('confirm-title').textContent = title;
     $('confirm-message').textContent = message;
     $('confirm-ok-btn').textContent = okLabel;
-    $('confirm-modal').hidden = false;
-    $('confirm-ok-btn').focus();
+    openManagedModal('confirm-modal', 'confirm-cancel-btn', () => {
+      if (confirmResolver) {
+        const fn = confirmResolver;
+        confirmResolver = null;
+        fn(false);
+      }
+    });
   });
 }
 
-function closeConfirm(result) {
-  $('confirm-modal').hidden = true;
-  if (confirmResolver) {
-    const fn = confirmResolver;
-    confirmResolver = null;
+function closeConfirm(result, restoreFocus = true) {
+  const fn = confirmResolver;
+  confirmResolver = null;
+  closeManagedModal('confirm-modal', { restoreFocus });
+  if (fn) {
     fn(result);
   }
 }
 
-function invalidateThumbCache(stampId) {
-  if (!stampId) return;
-  const cached = thumbUrlCache.get(stampId);
+function openLightbox(url) {
+  const img = /** @type {HTMLImageElement} */ ($('lightbox-img'));
+  img.src = url;
+  openManagedModal('lightbox-modal', 'lightbox-close-btn', () => {
+    img.removeAttribute('src');
+  });
+}
+
+function closeLightbox() {
+  closeManagedModal('lightbox-modal', { restoreFocus: true });
+}
+
+function openIosModal() {
+  openManagedModal('ios-modal', 'ios-close-btn');
+}
+
+function closeIosModal() {
+  closeManagedModal('ios-modal', { restoreFocus: true });
+}
+
+// Thumbnail LRU Cache Helpers
+function getCurrentlyMountedThumbKeys() {
+  const mounted = new Set();
+  for (const card of vgrid.mountedCards.values()) {
+    const k = card.getAttribute('data-thumb-key');
+    if (k) mounted.add(k);
+  }
+  return mounted;
+}
+
+function evictThumbCacheIfNeeded() {
+  if (thumbUrlCache.size <= MAX_THUMB_CACHE) return;
+  const mountedKeys = getCurrentlyMountedThumbKeys();
+  for (const [key, url] of thumbUrlCache.entries()) {
+    if (thumbUrlCache.size <= MAX_THUMB_CACHE) break;
+    if (mountedKeys.has(key)) continue;
+    if (url) URL.revokeObjectURL(url);
+    thumbUrlCache.delete(key);
+  }
+}
+
+function invalidateThumbCache(cacheKey) {
+  if (!cacheKey) return;
+  const cached = thumbUrlCache.get(cacheKey);
   if (cached) {
     URL.revokeObjectURL(cached);
   }
-  thumbUrlCache.delete(stampId);
+  thumbUrlCache.delete(cacheKey);
 }
 
 function clearAllThumbCache() {
@@ -157,6 +383,81 @@ function clearAllThumbCache() {
     if (url) URL.revokeObjectURL(url);
   }
   thumbUrlCache.clear();
+  thumbInFlight.clear();
+}
+
+function touchThumbCache(cacheKey, url) {
+  if (thumbUrlCache.has(cacheKey)) {
+    thumbUrlCache.delete(cacheKey);
+  }
+  thumbUrlCache.set(cacheKey, url);
+  evictThumbCacheIfNeeded();
+}
+
+function renderThumbImg(slot, url) {
+  if (!slot) return;
+  slot.innerHTML = '';
+  const img = document.createElement('img');
+  img.src = url;
+  img.alt = '';
+  img.decoding = 'async';
+  slot.appendChild(img);
+}
+
+function resetThumbPlaceholder(slot) {
+  if (!slot) return;
+  const existingImg = slot.querySelector('img');
+  if (existingImg) {
+    existingImg.removeAttribute('src');
+  }
+  slot.innerHTML =
+    '<svg class="stamp-thumb-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">' +
+    '<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 2"/>' +
+    '<circle cx="9" cy="9" r="1.5"/>' +
+    '<path d="M21 16l-5-5-8 8"/>' +
+    '</svg>';
+}
+
+async function attachThumbnailToCard(card, stamp) {
+  const slot = card.querySelector('.stamp-thumb');
+  if (!slot) return;
+  const stampUuid = String(stamp.uuid || stamp.id);
+  const stampId = String(stamp.id);
+
+  if (thumbUrlCache.has(stampUuid)) {
+    const cachedUrl = thumbUrlCache.get(stampUuid) ?? null;
+    touchThumbCache(stampUuid, cachedUrl);
+    if (cachedUrl && card.isConnected && card.getAttribute('data-open-id') === stampId) {
+      renderThumbImg(slot, cachedUrl);
+    }
+    return;
+  }
+
+  let promise = thumbInFlight.get(stampUuid);
+  if (!promise) {
+    promise = (async () => {
+      try {
+        const blob = await getThumbnailBlob(stampUuid, stampId);
+        if (!blob) {
+          touchThumbCache(stampUuid, null);
+          return null;
+        }
+        const url = URL.createObjectURL(blob);
+        touchThumbCache(stampUuid, url);
+        return url;
+      } catch {
+        return null;
+      } finally {
+        thumbInFlight.delete(stampUuid);
+      }
+    })();
+    thumbInFlight.set(stampUuid, promise);
+  }
+
+  const resolvedUrl = await promise;
+  if (resolvedUrl && card.isConnected && card.getAttribute('data-open-id') === stampId) {
+    renderThumbImg(slot, resolvedUrl);
+  }
 }
 
 /**
@@ -239,7 +540,7 @@ async function resizeImageToJpeg(file, maxLongSide = 800, quality = 0.8) {
 }
 
 // Navigation & View Switching
-function setActiveView(viewName) {
+function setActiveView(viewName, { focusForm = false } = {}) {
   state.activeView = viewName;
 
   $('view-list').hidden = viewName !== 'list';
@@ -259,11 +560,23 @@ function setActiveView(viewName) {
   });
 
   if (viewName === 'list') {
-    renderListView();
-  } else if (viewName === 'summary') {
-    renderSummaryView();
-  } else if (viewName === 'settings') {
-    renderSettingsView();
+    scheduleListQuery(true);
+  } else {
+    if (state.activeListAbort) {
+      state.activeListAbort.abort();
+      state.activeListAbort = null;
+    }
+    unmountAllVirtualCards();
+
+    if (viewName === 'summary') {
+      renderSummaryView();
+    } else if (viewName === 'settings') {
+      renderSettingsView();
+    } else if (viewName === 'form' && focusForm) {
+      window.requestAnimationFrame(() => {
+        $('field-megnevezes')?.focus();
+      });
+    }
   }
 
   window.scrollTo({ top: 0, behavior: 'auto' });
@@ -272,7 +585,7 @@ function setActiveView(viewName) {
 function updateBackupReminderBanner() {
   const banner = $('backup-reminder-banner');
   if (!banner) return;
-  const shouldShow = !state.reminderDismissed && shouldShowBackupReminder(state.stamps.length);
+  const shouldShow = !state.reminderDismissed && shouldShowBackupReminder(state.totalCatalogCount);
   if (shouldShow) {
     const days = state.settings.reminderDays ?? 7;
     const desc = $('backup-reminder-desc');
@@ -283,27 +596,22 @@ function updateBackupReminderBanner() {
   banner.hidden = !shouldShow;
 }
 
-// Filtering & Sorting
-function getUniqueSeriesList() {
-  const set = new Set();
-  for (const s of state.stamps) {
-    const name = String(s.sorozatNeve || '').trim();
-    if (name) set.add(name);
-  }
-  return Array.from(set).sort((a, b) => a.localeCompare(b, 'hu'));
+// Facets & Select Population (IndexedDB key cursors ONLY)
+async function refreshFacetsAndCounts() {
+  const [count, facets] = await Promise.all([countStamps(), getFilterFacets()]);
+  state.totalCatalogCount = count;
+  state.facets = facets;
+  populateSelectOptions();
+  updateBackupReminderBanner();
 }
 
 function populateSelectOptions() {
-  const allTypes = new Set(state.settings.types);
-  const allConditions = new Set(state.settings.conditions);
-  for (const s of state.stamps) {
-    if (s.tipus) allTypes.add(s.tipus);
-    if (s.allapot) allConditions.add(s.allapot);
-  }
+  const allTypes = new Set([...state.settings.types, ...state.facets.types]);
+  const allConditions = new Set([...state.settings.conditions, ...state.facets.conditions]);
+  const seriesList = state.facets.series || [];
 
-  // Filter dropdowns
   const typeFilter = /** @type {HTMLSelectElement} */ ($('filter-type'));
-  const prevType = typeFilter.value;
+  const prevType = state.filterType || typeFilter.value;
   typeFilter.innerHTML = '<option value="">Minden típus</option>';
   for (const t of allTypes) {
     const opt = document.createElement('option');
@@ -311,10 +619,15 @@ function populateSelectOptions() {
     opt.textContent = t;
     typeFilter.appendChild(opt);
   }
-  typeFilter.value = allTypes.has(prevType) ? prevType : '';
+  if (allTypes.has(prevType)) {
+    typeFilter.value = prevType;
+  } else {
+    typeFilter.value = '';
+    state.filterType = '';
+  }
 
   const condFilter = /** @type {HTMLSelectElement} */ ($('filter-condition'));
-  const prevCond = condFilter.value;
+  const prevCond = state.filterCondition || condFilter.value;
   condFilter.innerHTML = '<option value="">Minden állapot</option>';
   for (const c of allConditions) {
     const opt = document.createElement('option');
@@ -322,11 +635,15 @@ function populateSelectOptions() {
     opt.textContent = c;
     condFilter.appendChild(opt);
   }
-  condFilter.value = allConditions.has(prevCond) ? prevCond : '';
+  if (allConditions.has(prevCond)) {
+    condFilter.value = prevCond;
+  } else {
+    condFilter.value = '';
+    state.filterCondition = '';
+  }
 
   const seriesFilter = /** @type {HTMLSelectElement} */ ($('filter-series'));
-  const prevSeries = seriesFilter.value;
-  const seriesList = getUniqueSeriesList();
+  const prevSeries = state.filterSeries || seriesFilter.value;
   seriesFilter.innerHTML = '<option value="">Minden sorozat</option>';
   for (const sr of seriesList) {
     const opt = document.createElement('option');
@@ -341,7 +658,6 @@ function populateSelectOptions() {
     state.filterSeries = '';
   }
 
-  // Form dropdowns & datalist
   const formType = /** @type {HTMLSelectElement} */ ($('field-tipus'));
   const prevFormType = formType.value;
   formType.innerHTML = '';
@@ -377,169 +693,566 @@ function populateSelectOptions() {
   }
 }
 
-function getFilteredAndSortedStamps() {
-  const q = state.search.trim().toLowerCase();
-
-  const filtered = state.stamps.filter((s) => {
-    if (state.filterType && s.tipus !== state.filterType) return false;
-    if (state.filterCondition && s.allapot !== state.filterCondition) return false;
-    if (state.filterSeries && String(s.sorozatNeve || '').trim() !== state.filterSeries) return false;
-
-    if (q) {
-      const haystack = [
-        s.id,
-        s.ev,
-        s.megnevezes,
-        s.sorozatNeve,
-        s.tipus,
-        s.allapot,
-        s.katalogusszam,
-        s.blokkSorszam,
-        s.hely,
-        s.megjegyzes
-      ]
-        .join(' ')
-        .toLowerCase();
-      if (!haystack.includes(q)) return false;
-    }
-
-    return true;
-  });
-
-  filtered.sort((a, b) => {
-    switch (state.sortBy) {
-      case 'id-asc':
-        return parseIdSequence(a.id) - parseIdSequence(b.id) || String(a.id).localeCompare(String(b.id), 'hu');
-      case 'id-desc':
-        return parseIdSequence(b.id) - parseIdSequence(a.id) || String(b.id).localeCompare(String(a.id), 'hu');
-      case 'ev-asc': {
-        const ya = parseInt(a.ev, 10) || 999999;
-        const yb = parseInt(b.ev, 10) || 999999;
-        return ya - yb || String(a.megnevezes).localeCompare(String(b.megnevezes), 'hu');
-      }
-      case 'ev-desc': {
-        const ya = parseInt(a.ev, 10) || -1;
-        const yb = parseInt(b.ev, 10) || -1;
-        return yb - ya || String(a.megnevezes).localeCompare(String(b.megnevezes), 'hu');
-      }
-      case 'nev-asc':
-        return String(a.megnevezes || '').localeCompare(String(b.megnevezes || ''), 'hu');
-      case 'ertek-desc': {
-        const va = Number(a.becsultErtek) || -1;
-        const vb = Number(b.becsultErtek) || -1;
-        return vb - va;
-      }
-      case 'modositva-desc':
-      default:
-        return String(b.modositva || '').localeCompare(String(a.modositva || ''));
-    }
-  });
-
-  return filtered;
+function isDirectModifiedMode() {
+  return (
+    !state.search.trim() &&
+    !state.filterType &&
+    !state.filterCondition &&
+    !state.filterSeries &&
+    state.sortBy === 'modositva-desc'
+  );
 }
 
-// Lazy thumbnail loader
-function setupLazyThumbnails(container) {
-  if (thumbObserver) {
-    thumbObserver.disconnect();
-    thumbObserver = null;
+// Virtual Grid Geometry & Helpers
+function readVirtualGeometry() {
+  const hostEl = vgrid.hostEl || $('stamp-list-container');
+  if (!hostEl) return vgrid.geom;
+  const cs = window.getComputedStyle(hostEl);
+  const cols = Math.max(1, parseInt(cs.getPropertyValue('--vgrid-cols'), 10) || 1);
+  const gap = Math.max(0, parseFloat(cs.getPropertyValue('--vgrid-gap')) || 10);
+  const cardH = Math.max(60, parseFloat(cs.getPropertyValue('--vgrid-card-h')) || 108);
+  return {
+    cols,
+    gap,
+    cardH,
+    rowPitch: cardH + gap
+  };
+}
+
+function getStickyHeaderOffset() {
+  const topBar = document.querySelector('.top-bar');
+  return topBar ? topBar.getBoundingClientRect().height + 8 : 56;
+}
+
+function ensureVirtualGridHost() {
+  const host = $('stamp-list-container');
+  if (!host) return null;
+  if (!vgrid.initialized) {
+    host.innerHTML = '';
+    const spacer = document.createElement('div');
+    spacer.className = 'virtual-grid-spacer';
+    const win = document.createElement('div');
+    win.className = 'virtual-grid-window';
+    spacer.appendChild(win);
+    host.appendChild(spacer);
+
+    vgrid.hostEl = host;
+    vgrid.spacerEl = spacer;
+    vgrid.windowEl = win;
+    vgrid.geom = readVirtualGeometry();
+    vgrid.initialized = true;
+
+    window.addEventListener('scroll', onWindowScrollForVirtualGrid, { passive: true });
+    window.addEventListener('resize', onViewportOrHostResize, { passive: true });
+
+    if (typeof ResizeObserver === 'function') {
+      vgrid.resizeObserver = new ResizeObserver(() => {
+        onViewportOrHostResize();
+      });
+      vgrid.resizeObserver.observe(host);
+    }
+
+    host.addEventListener('focusin', (e) => {
+      const card = /** @type {HTMLElement | null} */ (e.target)?.closest?.('.stamp-card[data-v-idx]');
+      if (card) {
+        const idx = parseInt(card.getAttribute('data-v-idx') || '-1', 10);
+        if (!Number.isNaN(idx) && idx >= 0) {
+          vgrid.focusedIndex = idx;
+        }
+      }
+    });
+
+    host.addEventListener('keydown', handleVirtualGridKeydown);
+  }
+  return vgrid;
+}
+
+function onWindowScrollForVirtualGrid() {
+  if (state.activeView !== 'list' || state.listMode !== 'items' || !vgrid.hostEl || vgrid.hostEl.hidden) {
+    return;
+  }
+  if (vgrid.rafPending) return;
+  vgrid.rafPending = true;
+  window.requestAnimationFrame(() => {
+    vgrid.rafPending = false;
+    if (state.activeView !== 'list' || state.listMode !== 'items' || !vgrid.hostEl || vgrid.hostEl.hidden) {
+      return;
+    }
+    updateScrollAnchor();
+    renderVirtualWindow();
+  });
+}
+
+function updateScrollAnchor() {
+  if (!vgrid.hostEl || state.matchedTotalCount <= 0) {
+    vgrid.anchorIndex = 0;
+    vgrid.anchorRemainder = 0;
+    return;
+  }
+  const rect = vgrid.hostEl.getBoundingClientRect();
+  const topOffset = getStickyHeaderOffset();
+  const viewportTopInHost = Math.max(0, topOffset - rect.top);
+  const anchorRow = Math.max(0, Math.floor(viewportTopInHost / vgrid.geom.rowPitch));
+  vgrid.anchorRemainder = Math.max(0, viewportTopInHost - anchorRow * vgrid.geom.rowPitch);
+  vgrid.anchorIndex = Math.min(state.matchedTotalCount - 1, anchorRow * vgrid.geom.cols);
+}
+
+function onViewportOrHostResize() {
+  if (state.activeView !== 'list' || state.listMode !== 'items' || !vgrid.hostEl || vgrid.hostEl.hidden) {
+    return;
   }
 
-  const slots = container.querySelectorAll('.stamp-thumb[data-stamp-uuid]');
-  if (slots.length === 0) return;
+  const prevGeom = vgrid.geom;
+  const nextGeom = readVirtualGeometry();
+  const layoutChanged =
+    nextGeom.cols !== prevGeom.cols ||
+    Math.abs(nextGeom.cardH - prevGeom.cardH) > 0.5 ||
+    Math.abs(nextGeom.gap - prevGeom.gap) > 0.5;
 
-  const loadSlot = async (slot) => {
-    const stampUuid = slot.getAttribute('data-stamp-uuid');
-    const stampId = slot.getAttribute('data-stamp-id') || null;
-    if (!stampUuid || slot.dataset.loaded === '1') return;
-    slot.dataset.loaded = '1';
+  if (layoutChanged) {
+    vgrid.geom = nextGeom;
+    updateVirtualSpacerHeight();
 
-    if (thumbUrlCache.has(stampUuid)) {
-      const cachedUrl = thumbUrlCache.get(stampUuid);
-      if (cachedUrl) {
-        renderThumbImg(slot, cachedUrl);
+    if (window.scrollY > 40 && vgrid.anchorIndex > 0 && state.matchedTotalCount > 0) {
+      const topOffset = getStickyHeaderOffset();
+      const hostDocTop = window.scrollY + vgrid.hostEl.getBoundingClientRect().top;
+      const newRow = Math.floor(vgrid.anchorIndex / nextGeom.cols);
+      const remainder = Math.min(vgrid.anchorRemainder, Math.max(0, nextGeom.rowPitch - 1));
+      const targetY = Math.max(0, Math.round(hostDocTop - topOffset + newRow * nextGeom.rowPitch + remainder));
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+    }
+  }
+
+  renderVirtualWindow();
+}
+
+function computeVisibleWindowRange() {
+  const totalCount = state.matchedTotalCount;
+  if (totalCount <= 0 || !vgrid.hostEl) {
+    return { startIdx: 0, endIdx: -1, startRow: 0 };
+  }
+
+  const { cols, rowPitch } = vgrid.geom;
+  const totalRows = Math.ceil(totalCount / cols);
+  const totalHeight = totalRows > 0 ? totalRows * rowPitch - vgrid.geom.gap : 0;
+  const hostRect = vgrid.hostEl.getBoundingClientRect();
+
+  const visibleTop = Math.max(0, -hostRect.top);
+  const visibleBottom = Math.max(0, Math.min(totalHeight, window.innerHeight - hostRect.top));
+
+  const firstVisibleRow = Math.max(0, Math.floor(visibleTop / rowPitch));
+  const lastVisibleRow = Math.max(
+    firstVisibleRow,
+    Math.min(totalRows - 1, Math.floor(visibleBottom / rowPitch))
+  );
+
+  const startRow = Math.max(0, firstVisibleRow - VGRID_OVERSCAN_ROWS);
+  const endRow = Math.min(totalRows - 1, lastVisibleRow + VGRID_OVERSCAN_ROWS);
+
+  const startIdx = startRow * cols;
+  const endIdx = Math.min(totalCount - 1, (endRow + 1) * cols - 1);
+  return { startIdx, endIdx, startRow };
+}
+
+function updateVirtualSpacerHeight() {
+  if (!vgrid.spacerEl) return;
+  const totalCount = state.matchedTotalCount;
+  if (totalCount <= 0) {
+    vgrid.spacerEl.style.height = '0px';
+    return;
+  }
+  const { cols, gap, rowPitch } = vgrid.geom;
+  const totalRows = Math.ceil(totalCount / cols);
+  const totalHeight = Math.max(0, totalRows * rowPitch - gap);
+  vgrid.spacerEl.style.height = `${totalHeight}px`;
+}
+
+function unmountAllVirtualCards() {
+  for (const card of vgrid.mountedCards.values()) {
+    const thumb = card.querySelector('.stamp-thumb');
+    const img = thumb?.querySelector('img');
+    if (img) img.removeAttribute('src');
+    card.remove();
+  }
+  vgrid.mountedCards.clear();
+  if (vgrid.windowEl) {
+    vgrid.windowEl.innerHTML = '';
+    vgrid.windowEl.style.transform = 'translate3d(0, 0px, 0)';
+  }
+  if (vgrid.spacerEl) {
+    vgrid.spacerEl.style.height = '0px';
+  }
+  vgrid.renderedStartIdx = -1;
+  vgrid.renderedEndIdx = -1;
+  evictThumbCacheIfNeeded();
+}
+
+function getStampIdAtIndex(index) {
+  if (isDirectModifiedMode()) {
+    return directIndexToId.get(index) || null;
+  }
+  return state.matchedIds && index >= 0 && index < state.matchedIds.length ? state.matchedIds[index] : null;
+}
+
+function getStampAtIndex(index) {
+  const id = getStampIdAtIndex(index);
+  return id ? getCachedStamp(id) : null;
+}
+
+function createStampCardElement(stamp, idx) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'stamp-card';
+  btn.setAttribute('data-open-id', String(stamp.id));
+  btn.setAttribute('data-v-idx', String(idx));
+  btn.setAttribute('data-thumb-key', String(stamp.uuid || stamp.id));
+
+  const metaParts = [];
+  if (stamp.sorozatNeve) metaParts.push(stamp.sorozatNeve);
+  if (stamp.tipus) metaParts.push(stamp.tipus);
+  if (stamp.allapot) metaParts.push(stamp.allapot);
+  metaParts.push(`${stamp.db || 1} db`);
+
+  const valueText = formatCurrency(stamp.becsultErtek);
+  const idYearParts = [
+    `<span class="mono-id">${escapeHtml(stamp.id)}</span>`,
+    stamp.ev ? `<span class="tabular">${escapeHtml(stamp.ev)}</span>` : '',
+    stamp.katalogusszam ? `<span>${escapeHtml(stamp.katalogusszam)}</span>` : ''
+  ]
+    .filter(Boolean)
+    .join('<span>·</span>');
+
+  btn.innerHTML = `
+    <div class="stamp-thumb">
+      <svg class="stamp-thumb-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 2"/>
+        <circle cx="9" cy="9" r="1.5"/>
+        <path d="M21 16l-5-5-8 8"/>
+      </svg>
+    </div>
+    <div class="stamp-card-body">
+      <div class="stamp-card-top">
+        <div class="stamp-card-id-year">${idYearParts}</div>
+        ${valueText ? `<span class="stamp-card-value">${escapeHtml(valueText)}</span>` : ''}
+      </div>
+      <h3 class="stamp-card-title">${escapeHtml(stamp.megnevezes)}</h3>
+      <div class="stamp-card-meta">${escapeHtml(metaParts.join(' · '))}</div>
+    </div>
+  `;
+
+  attachThumbnailToCard(btn, stamp);
+  return btn;
+}
+
+function createLoadingCardPlaceholder(idx) {
+  const div = document.createElement('div');
+  div.className = 'stamp-card';
+  div.setAttribute('data-v-placeholder', String(idx));
+  div.setAttribute('aria-hidden', 'true');
+  div.innerHTML = `
+    <div class="stamp-thumb"></div>
+    <div class="stamp-card-body">
+      <div class="stamp-card-top"><span class="muted-text">Betöltés…</span></div>
+    </div>
+  `;
+  return div;
+}
+
+async function ensureVirtualRangeLoaded(startIdx, endIdx, token = state.listQueryToken, signal = state.activeListAbort?.signal || null) {
+  if (endIdx < startIdx || state.matchedTotalCount <= 0) return;
+
+  if (isDirectModifiedMode()) {
+    let minMissing = -1;
+    let maxMissing = -1;
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      if (!getStampAtIndex(i) && !directIndexInFlight.has(i)) {
+        if (minMissing === -1) minMissing = i;
+        maxMissing = i;
       }
-      return;
+    }
+    if (minMissing === -1) return;
+
+    const chunkStart = Math.max(0, minMissing - 8);
+    const neededSpan = maxMissing - chunkStart + 16;
+    const limit = Math.max(DIRECT_FETCH_MIN_CHUNK, neededSpan);
+    for (let i = chunkStart; i < chunkStart + limit && i < state.matchedTotalCount; i += 1) {
+      directIndexInFlight.add(i);
     }
 
     try {
-      const blob = await getThumbnailBlob(stampUuid, stampId);
-      if (!blob) {
-        thumbUrlCache.set(stampUuid, null);
-        return;
+      const page = await fetchDirectModifiedPage({ offset: chunkStart, limit, signal });
+      if (page.cancelled || token !== state.listQueryToken) return;
+      page.items.forEach((item, offsetIdx) => {
+        const absIdx = chunkStart + offsetIdx;
+        directIndexToId.set(absIdx, String(item.id));
+        setCachedStamp(item);
+      });
+    } finally {
+      for (let i = chunkStart; i < chunkStart + limit; i += 1) {
+        directIndexInFlight.delete(i);
       }
-      const url = URL.createObjectURL(blob);
-      thumbUrlCache.set(stampUuid, url);
-      if (slot.isConnected) {
-        renderThumbImg(slot, url);
-      }
-    } catch {
-      // Keep clean placeholder if blob fails
     }
-  };
+    return;
+  }
 
-  if ('IntersectionObserver' in window) {
-    thumbObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            thumbObserver?.unobserve(entry.target);
-            loadSlot(entry.target);
-          }
-        }
-      },
-      { rootMargin: '200px 0px' }
-    );
+  // Compact ID index mode
+  if (!state.matchedIds) return;
+  const missingIds = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const id = state.matchedIds[i];
+    if (id && !getCachedStamp(id)) {
+      missingIds.push(id);
+    }
+  }
+  if (missingIds.length === 0) return;
 
-    slots.forEach((slot) => thumbObserver.observe(slot));
-  } else {
-    slots.forEach((slot) => loadSlot(slot));
+  const prefetchEnd = Math.min(state.matchedIds.length - 1, endIdx + 24);
+  const prefetchIds = [...missingIds];
+  for (let i = endIdx + 1; i <= prefetchEnd; i += 1) {
+    const id = state.matchedIds[i];
+    if (id && !getCachedStamp(id)) prefetchIds.push(id);
+  }
+
+  const fetched = await getStampsByIds(prefetchIds);
+  if ((signal && signal.aborted) || token !== state.listQueryToken) return;
+  for (const item of fetched) {
+    setCachedStamp(item);
   }
 }
 
-function renderThumbImg(slot, url) {
-  slot.innerHTML = '';
-  const img = document.createElement('img');
-  img.src = url;
-  img.alt = '';
-  img.loading = 'lazy';
-  slot.appendChild(img);
+function renderVirtualWindow() {
+  if (!vgrid.hostEl || !vgrid.windowEl || !vgrid.spacerEl) return;
+  if (state.activeView !== 'list' || state.listMode !== 'items' || vgrid.hostEl.hidden) return;
+
+  vgrid.geom = readVirtualGeometry();
+  updateVirtualSpacerHeight();
+
+  const { startIdx, endIdx, startRow } = computeVisibleWindowRange();
+  if (endIdx < startIdx) {
+    unmountAllVirtualCards();
+    return;
+  }
+
+  const topPx = startRow * vgrid.geom.rowPitch;
+  vgrid.windowEl.style.transform = `translate3d(0, ${topPx}px, 0)`;
+
+  const activeFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const focusedCardBefore =
+    activeFocus && vgrid.windowEl.contains(activeFocus) ? activeFocus.closest('.stamp-card[data-open-id]') : null;
+  const focusedOpenId = focusedCardBefore ? focusedCardBefore.getAttribute('data-open-id') : null;
+
+  /** @type {HTMLElement[]} */
+  const desiredNodes = [];
+  /** @type {Set<string>} */
+  const keepIds = new Set();
+  let hasMissing = false;
+
+  for (let idx = startIdx; idx <= endIdx; idx += 1) {
+    const stamp = getStampAtIndex(idx);
+    if (!stamp) {
+      hasMissing = true;
+      desiredNodes.push(createLoadingCardPlaceholder(idx));
+      continue;
+    }
+
+    const id = String(stamp.id);
+    keepIds.add(id);
+    let card = vgrid.mountedCards.get(id);
+    if (!card) {
+      card = createStampCardElement(stamp, idx);
+      vgrid.mountedCards.set(id, card);
+    } else if (card.getAttribute('data-v-idx') !== String(idx)) {
+      card.setAttribute('data-v-idx', String(idx));
+    }
+    desiredNodes.push(card);
+  }
+
+  // If the currently focused card is about to unmount (e.g., user wheeled far away),
+  // move focus cleanly to the virtual list host rather than dropping to <body>.
+  if (focusedOpenId && !keepIds.has(focusedOpenId) && vgrid.hostEl) {
+    vgrid.hostEl.focus({ preventScroll: true });
+  }
+
+  // Remove stale cards no longer in window
+  for (const [id, card] of vgrid.mountedCards.entries()) {
+    if (!keepIds.has(id)) {
+      const slot = card.querySelector('.stamp-thumb');
+      resetThumbPlaceholder(slot);
+      card.remove();
+      vgrid.mountedCards.delete(id);
+    }
+  }
+
+  // Keyed DOM reconciliation preserving existing mounted nodes cleanly
+  const win = vgrid.windowEl;
+  // Remove placeholder nodes first
+  Array.from(win.children).forEach((child) => {
+    if (child.hasAttribute('data-v-placeholder')) {
+      child.remove();
+    }
+  });
+
+  for (let i = 0; i < desiredNodes.length; i += 1) {
+    const desired = desiredNodes[i];
+    const currentAtSlot = win.children[i] || null;
+    if (currentAtSlot !== desired) {
+      win.insertBefore(desired, currentAtSlot);
+    }
+  }
+
+  // Prune any unexpected trailing children
+  while (win.children.length > desiredNodes.length) {
+    const last = win.lastElementChild;
+    if (!last) break;
+    last.remove();
+  }
+
+  vgrid.renderedStartIdx = startIdx;
+  vgrid.renderedEndIdx = endIdx;
+  evictThumbCacheIfNeeded();
+
+  if (hasMissing && !vgrid.hydratingRange) {
+    hydrateRangeAsync(startIdx, endIdx);
+  } else if (hasMissing) {
+    vgrid.pendingHydrationRange = { startIdx, endIdx };
+  }
 }
 
-// Render List & Series Views
-function renderListView() {
-  populateSelectOptions();
-  updateBackupReminderBanner();
+async function hydrateRangeAsync(startIdx, endIdx) {
+  vgrid.hydratingRange = true;
+  const token = state.listQueryToken;
+  const signal = state.activeListAbort?.signal || null;
 
-  const filtered = getFilteredAndSortedStamps();
-  const totalPieces = filtered.reduce((acc, s) => acc + (Number(s.db) || 1), 0);
-  $('list-subtitle').textContent = `${formatNumber(filtered.length)} tétel · ${formatNumber(totalPieces)} db`;
+  try {
+    await ensureVirtualRangeLoaded(startIdx, endIdx, token, signal);
+    if (token === state.listQueryToken && state.activeView === 'list' && state.listMode === 'items') {
+      renderVirtualWindow();
+    }
+  } catch {
+    // Ignore aborted range fetch
+  } finally {
+    vgrid.hydratingRange = false;
+    if (vgrid.pendingHydrationRange && token === state.listQueryToken) {
+      const next = vgrid.pendingHydrationRange;
+      vgrid.pendingHydrationRange = null;
+      hydrateRangeAsync(next.startIdx, next.endIdx);
+    }
+  }
+}
+
+async function focusVirtualIndex(targetIdx) {
+  if (state.matchedTotalCount <= 0 || !vgrid.hostEl) return;
+  const clamped = Math.max(0, Math.min(state.matchedTotalCount - 1, targetIdx));
+  vgrid.focusedIndex = clamped;
+
+  const { cols, rowPitch, cardH } = vgrid.geom;
+  const targetRow = Math.floor(clamped / cols);
+  const hostDocTop = window.scrollY + vgrid.hostEl.getBoundingClientRect().top;
+  const itemTopInDoc = hostDocTop + targetRow * rowPitch;
+  const itemBottomInDoc = itemTopInDoc + cardH;
+  const topBound = window.scrollY + getStickyHeaderOffset() + 8;
+  const bottomBound = window.scrollY + window.innerHeight - 84;
+
+  if (itemTopInDoc < topBound) {
+    window.scrollTo({ top: Math.max(0, Math.round(itemTopInDoc - getStickyHeaderOffset() - 12)), behavior: 'auto' });
+  } else if (itemBottomInDoc > bottomBound) {
+    window.scrollTo({
+      top: Math.max(0, Math.round(itemBottomInDoc - window.innerHeight + 92)),
+      behavior: 'auto'
+    });
+  }
+
+  const token = state.listQueryToken;
+  const signal = state.activeListAbort?.signal || null;
+  const fetchStart = Math.max(0, clamped - cols * 2);
+  const fetchEnd = Math.min(state.matchedTotalCount - 1, clamped + cols * 2);
+  await ensureVirtualRangeLoaded(fetchStart, fetchEnd, token, signal);
+  if (token !== state.listQueryToken || state.activeView !== 'list' || state.listMode !== 'items') return;
+
+  renderVirtualWindow();
+  const targetCard = vgrid.windowEl?.querySelector(`.stamp-card[data-v-idx="${clamped}"]`);
+  if (targetCard instanceof HTMLElement) {
+    targetCard.focus({ preventScroll: true });
+  }
+}
+
+function handleVirtualGridKeydown(e) {
+  if (state.activeView !== 'list' || state.listMode !== 'items' || state.matchedTotalCount <= 0) return;
+
+  const card = e.target instanceof HTMLElement ? e.target.closest('.stamp-card[data-v-idx]') : null;
+  const currentIdx = card
+    ? parseInt(card.getAttribute('data-v-idx') || '0', 10)
+    : vgrid.focusedIndex !== null
+      ? vgrid.focusedIndex
+      : 0;
+
+  const { cols } = vgrid.geom;
+  let nextIdx = null;
+
+  switch (e.key) {
+    case 'ArrowRight':
+      nextIdx = Math.min(state.matchedTotalCount - 1, currentIdx + 1);
+      break;
+    case 'ArrowLeft':
+      nextIdx = Math.max(0, currentIdx - 1);
+      break;
+    case 'ArrowDown':
+      nextIdx = Math.min(state.matchedTotalCount - 1, currentIdx + cols);
+      break;
+    case 'ArrowUp':
+      nextIdx = Math.max(0, currentIdx - cols);
+      break;
+    case 'Home':
+      nextIdx = 0;
+      break;
+    case 'End':
+      nextIdx = state.matchedTotalCount - 1;
+      break;
+    default:
+      return;
+  }
+
+  if (nextIdx !== null) {
+    e.preventDefault();
+    focusVirtualIndex(nextIdx);
+  }
+}
+
+// Query Orchestration (Items & Series Modes)
+function updateListHeaderAndEmptyState() {
+  const countText = `${formatNumber(state.matchedTotalCount)} tétel`;
+  $('list-subtitle').textContent =
+    state.matchedTotalPieces !== null ? `${countText} · ${formatNumber(state.matchedTotalPieces)} db` : countText;
 
   const hasFilters = Boolean(
     state.search.trim() || state.filterType || state.filterCondition || state.filterSeries
   );
   $('active-filters-bar').hidden = !hasFilters;
   if (hasFilters) {
-    $('active-filters-text').textContent = `Szűrt találat: ${formatNumber(filtered.length)} tétel`;
+    $('active-filters-text').textContent = `Szűrt találat: ${formatNumber(state.matchedTotalCount)} tétel`;
   }
 
-  $('mode-items-btn').classList.toggle('is-active', state.listMode === 'items');
-  $('mode-items-btn').setAttribute('aria-selected', String(state.listMode === 'items'));
-  $('mode-series-btn').classList.toggle('is-active', state.listMode === 'series');
-  $('mode-series-btn').setAttribute('aria-selected', String(state.listMode === 'series'));
+  const isItems = state.listMode === 'items';
+  $('mode-items-btn').classList.toggle('is-active', isItems);
+  $('mode-items-btn').setAttribute('aria-selected', String(isItems));
+  $('mode-items-btn').setAttribute('tabindex', isItems ? '0' : '-1');
+
+  $('mode-series-btn').classList.toggle('is-active', !isItems);
+  $('mode-series-btn').setAttribute('aria-selected', String(!isItems));
+  $('mode-series-btn').setAttribute('tabindex', !isItems ? '0' : '-1');
 
   const listContainer = $('stamp-list-container');
   const seriesContainer = $('series-list-container');
   const emptyState = $('empty-state');
 
-  if (filtered.length === 0) {
-    listContainer.innerHTML = '';
+  if (state.matchedTotalCount === 0) {
+    unmountAllVirtualCards();
     seriesContainer.innerHTML = '';
     listContainer.hidden = true;
     seriesContainer.hidden = true;
     emptyState.hidden = false;
 
-    if (state.stamps.length === 0) {
+    if (state.totalCatalogCount === 0) {
       $('empty-state-title').textContent = 'Még nincs rögzített bélyeg';
       $('empty-state-desc').textContent =
         'Kezdd el a gyűjteményed katalogizálását az első bélyeg fotójával és adataival, vagy tölts vissza korábbi mentést a Beállításokban.';
@@ -551,139 +1264,216 @@ function renderListView() {
       $('empty-add-btn').hidden = true;
       $('empty-reset-btn').hidden = false;
     }
-    return;
+    return false;
   }
 
   emptyState.hidden = true;
-
-  if (state.listMode === 'items') {
+  if (isItems) {
     seriesContainer.hidden = true;
     listContainer.hidden = false;
-    renderItemsGrid(listContainer, filtered);
   } else {
+    unmountAllVirtualCards();
     listContainer.hidden = true;
     seriesContainer.hidden = false;
-    renderSeriesGroups(seriesContainer, filtered);
+  }
+  return true;
+}
+
+function scheduleListQuery(immediate = false, { resetScroll = false } = {}) {
+  if (state.searchDebounceTimer) {
+    clearTimeout(state.searchDebounceTimer);
+    state.searchDebounceTimer = null;
+  }
+
+  if (resetScroll && window.scrollY > 0) {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    vgrid.anchorIndex = 0;
+    vgrid.anchorRemainder = 0;
+  }
+
+  if (immediate) {
+    executeListQuery();
+    return;
+  }
+
+  state.searchDebounceTimer = window.setTimeout(() => {
+    state.searchDebounceTimer = null;
+    executeListQuery();
+  }, SEARCH_DEBOUNCE_MS);
+}
+
+async function executeListQuery() {
+  if (state.activeView !== 'list') return;
+
+  if (state.activeListAbort) {
+    state.activeListAbort.abort();
+  }
+  const controller = new AbortController();
+  state.activeListAbort = controller;
+  const token = ++state.listQueryToken;
+  const signal = controller.signal;
+
+  try {
+    if (state.listMode === 'items') {
+      ensureVirtualGridHost();
+
+      if (isDirectModifiedMode()) {
+        const count = await countStamps();
+        if (signal.aborted || token !== state.listQueryToken) return;
+        state.totalCatalogCount = count;
+        state.matchedIds = null;
+        state.matchedTotalCount = count;
+        state.matchedTotalPieces = null;
+      } else {
+        const res = await queryMatchedStampIds({
+          search: state.search,
+          filterType: state.filterType,
+          filterCondition: state.filterCondition,
+          filterSeries: state.filterSeries,
+          sortBy: state.sortBy,
+          signal
+        });
+        if (res.cancelled || signal.aborted || token !== state.listQueryToken) return;
+        state.matchedIds = res.ids;
+        state.matchedTotalCount = res.totalCount;
+        state.matchedTotalPieces = res.totalPieces;
+      }
+
+      updateBackupReminderBanner();
+      const hasResults = updateListHeaderAndEmptyState();
+      if (!hasResults) return;
+
+      vgrid.geom = readVirtualGeometry();
+      updateVirtualSpacerHeight();
+      const { startIdx, endIdx } = computeVisibleWindowRange();
+      await ensureVirtualRangeLoaded(startIdx, Math.max(startIdx, endIdx), token, signal);
+      if (signal.aborted || token !== state.listQueryToken || state.activeView !== 'list') return;
+
+      renderVirtualWindow();
+      return;
+    }
+
+    // Series mode: aggregate headers via streaming IDB cursor
+    const res = await getSeriesGroupsSummary({
+      search: state.search,
+      filterType: state.filterType,
+      filterCondition: state.filterCondition,
+      filterSeries: state.filterSeries,
+      signal
+    });
+    if (res.cancelled || signal.aborted || token !== state.listQueryToken) return;
+
+    state.seriesGroups = res.groups;
+    state.matchedTotalCount = res.totalCount;
+    state.matchedTotalPieces = res.totalPieces;
+
+    if (res.groups.length === 1) {
+      state.expandedSeries.add(res.groups[0].key);
+    }
+
+    updateBackupReminderBanner();
+    const hasResults = updateListHeaderAndEmptyState();
+    if (!hasResults) return;
+
+    // Fetch first page for any currently expanded groups
+    const openKeys = res.groups
+      .filter((g) => state.expandedSeries.has(g.key))
+      .map((g) => g.key);
+
+    await Promise.all(
+      openKeys.map(async (key) => {
+        const existing = state.seriesLoadedPages.get(key);
+        const limit = existing ? Math.max(SERIES_PAGE_SIZE, existing.items.length) : SERIES_PAGE_SIZE;
+        const page = await getSeriesItemsPage({
+          seriesKey: key,
+          search: state.search,
+          filterType: state.filterType,
+          filterCondition: state.filterCondition,
+          filterSeries: state.filterSeries,
+          sortBy: state.sortBy,
+          offset: 0,
+          limit,
+          signal
+        });
+        if (!page.cancelled && token === state.listQueryToken) {
+          state.seriesLoadedPages.set(key, { total: page.total, items: page.items, loading: false });
+          for (const item of page.items) setCachedStamp(item);
+        }
+      })
+    );
+
+    if (signal.aborted || token !== state.listQueryToken || state.activeView !== 'list') return;
+    renderSeriesGroupsDom($('series-list-container'));
+  } catch (err) {
+    if (signal.aborted) return;
+    showToast(err instanceof Error ? err.message : 'Hiba történt a lista frissítésekor.');
   }
 }
 
-function renderItemsGrid(container, stamps) {
-  container.innerHTML = stamps
-    .map((s) => {
-      const metaParts = [];
-      if (s.sorozatNeve) metaParts.push(s.sorozatNeve);
-      if (s.tipus) metaParts.push(s.tipus);
-      if (s.allapot) metaParts.push(s.allapot);
-      metaParts.push(`${s.db || 1} db`);
-
-      const valueText = formatCurrency(s.becsultErtek);
-      const idYearParts = [
-        `<span class="mono-id">${escapeHtml(s.id)}</span>`,
-        s.ev ? `<span class="tabular">${escapeHtml(s.ev)}</span>` : '',
-        s.katalogusszam ? `<span>${escapeHtml(s.katalogusszam)}</span>` : ''
-      ]
-        .filter(Boolean)
-        .join('<span>·</span>');
-
-      return `
-        <button type="button" class="stamp-card" data-open-id="${escapeHtml(s.id)}">
-          <div class="stamp-thumb" data-stamp-uuid="${escapeHtml(s.uuid || s.id)}" data-stamp-id="${escapeHtml(s.id)}">
-            <svg class="stamp-thumb-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-              <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 2"/>
-              <circle cx="9" cy="9" r="1.5"/>
-              <path d="M21 16l-5-5-8 8"/>
-            </svg>
-          </div>
-          <div class="stamp-card-body">
-            <div class="stamp-card-top">
-              <div class="stamp-card-id-year">${idYearParts}</div>
-              ${valueText ? `<span class="stamp-card-value">${escapeHtml(valueText)}</span>` : ''}
-            </div>
-            <h3 class="stamp-card-title">${escapeHtml(s.megnevezes)}</h3>
-            <div class="stamp-card-meta">${escapeHtml(metaParts.join(' · '))}</div>
-          </div>
-        </button>
-      `;
-    })
-    .join('');
-
-  setupLazyThumbnails(container);
-}
-
-function renderSeriesGroups(container, stamps) {
-  /** @type {Map<string, Array<Record<string, any>>>} */
-  const groups = new Map();
+function renderSeriesGroupsDom(container) {
   const UNGROUPED_KEY = '__NO_SERIES__';
+  const groups = state.seriesGroups;
 
-  for (const s of stamps) {
-    const key = String(s.sorozatNeve || '').trim() || UNGROUPED_KEY;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(s);
-  }
-
-  const keys = Array.from(groups.keys()).sort((a, b) => {
-    if (a === UNGROUPED_KEY) return 1;
-    if (b === UNGROUPED_KEY) return -1;
-    return a.localeCompare(b, 'hu');
-  });
-
-  container.innerHTML = keys
-    .map((key) => {
-      const items = groups.get(key) || [];
-      const totalDb = items.reduce((acc, s) => acc + (Number(s.db) || 1), 0);
-      const isOpen = state.expandedSeries.has(key) || keys.length === 1;
-      const displayName = key === UNGROUPED_KEY ? 'Sorozat nélküli tételek' : key;
-
-      const years = items
-        .map((i) => parseInt(i.ev, 10))
-        .filter((y) => !Number.isNaN(y));
-      const yearSpan =
-        years.length > 0
-          ? Math.min(...years) === Math.max(...years)
-            ? `${Math.min(...years)}`
-            : `${Math.min(...years)}–${Math.max(...years)}`
-          : '';
-
+  container.innerHTML = groups
+    .map((g) => {
+      const isOpen = state.expandedSeries.has(g.key) || groups.length === 1;
       const metaLine = [
-        `${formatNumber(items.length)} tétel`,
-        `${formatNumber(totalDb)} db`,
-        yearSpan
+        `${formatNumber(g.count)} tétel`,
+        `${formatNumber(g.totalDb)} db`,
+        g.yearSpan
       ]
         .filter(Boolean)
         .join(' · ');
 
-      const rowsHtml = items
-        .map((item) => {
-          const sub = [item.id, item.ev, item.tipus, item.allapot, `${item.db || 1} db`]
-            .filter(Boolean)
-            .join(' · ');
-          return `
-            <button type="button" class="series-row-btn" data-open-id="${escapeHtml(item.id)}">
-              <div class="series-row-main">
-                <div class="series-row-title">${escapeHtml(item.megnevezes)}</div>
-                <div class="series-row-sub">${escapeHtml(sub)}</div>
-              </div>
-              <span class="muted-text" aria-hidden="true">›</span>
-            </button>
-          `;
-        })
-        .join('');
+      let innerHtml = '';
+      if (isOpen) {
+        const pageData = state.seriesLoadedPages.get(g.key);
+        const items = pageData ? pageData.items : [];
+        const totalInGroup = pageData ? pageData.total : g.count;
 
-      const quickAddBtn =
-        key !== UNGROUPED_KEY
-          ? `<button type="button" class="btn btn-secondary btn-compact series-quick-add" data-add-series="${escapeHtml(key)}">+ Új tétel ehhez a sorozathoz</button>`
-          : '';
+        const rowsHtml = pageData
+          ? items
+              .map((item) => {
+                const sub = [item.id, item.ev, item.tipus, item.allapot, `${item.db || 1} db`]
+                  .filter(Boolean)
+                  .join(' · ');
+                return `
+                  <button type="button" class="series-row-btn" data-open-id="${escapeHtml(item.id)}">
+                    <div class="series-row-main">
+                      <div class="series-row-title">${escapeHtml(item.megnevezes)}</div>
+                      <div class="series-row-sub">${escapeHtml(sub)}</div>
+                    </div>
+                    <span class="muted-text" aria-hidden="true">›</span>
+                  </button>
+                `;
+              })
+              .join('')
+          : '<p class="muted-text">Betöltés…</p>';
+
+        const remaining = Math.max(0, totalInGroup - items.length);
+        const loadMoreBtn =
+          pageData && remaining > 0
+            ? `<button type="button" class="btn btn-secondary btn-compact series-load-more" data-load-more-series="${escapeHtml(g.key)}">Továbbiak betöltése (${formatNumber(items.length)} / ${formatNumber(totalInGroup)})</button>`
+            : '';
+
+        const quickAddBtn =
+          g.key !== UNGROUPED_KEY
+            ? `<button type="button" class="btn btn-secondary btn-compact series-quick-add" data-add-series="${escapeHtml(g.key)}">+ Új tétel ehhez a sorozathoz</button>`
+            : '';
+
+        innerHtml = rowsHtml + loadMoreBtn + quickAddBtn;
+      }
 
       return `
         <div class="series-group ${isOpen ? 'is-open' : ''}">
           <button
             type="button"
             class="series-group-header"
-            data-toggle-series="${escapeHtml(key)}"
+            data-toggle-series="${escapeHtml(g.key)}"
             aria-expanded="${isOpen ? 'true' : 'false'}"
           >
             <div>
-              <div class="series-group-title">${escapeHtml(displayName)}</div>
+              <div class="series-group-title">${escapeHtml(g.displayName)}</div>
               <div class="series-group-meta">${escapeHtml(metaLine)}</div>
             </div>
             <svg class="series-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -691,13 +1481,45 @@ function renderSeriesGroups(container, stamps) {
             </svg>
           </button>
           <div class="series-group-items" ${isOpen ? '' : 'hidden'}>
-            ${rowsHtml}
-            ${quickAddBtn}
+            ${innerHtml}
           </div>
         </div>
       `;
     })
     .join('');
+}
+
+async function loadMoreSeriesItems(seriesKey) {
+  const existing = state.seriesLoadedPages.get(seriesKey) || { total: 0, items: [], loading: false };
+  if (existing.loading) return;
+  existing.loading = true;
+  state.seriesLoadedPages.set(seriesKey, existing);
+
+  const token = state.listQueryToken;
+  const signal = state.activeListAbort?.signal || null;
+
+  try {
+    const page = await getSeriesItemsPage({
+      seriesKey,
+      search: state.search,
+      filterType: state.filterType,
+      filterCondition: state.filterCondition,
+      filterSeries: state.filterSeries,
+      sortBy: state.sortBy,
+      offset: existing.items.length,
+      limit: SERIES_PAGE_SIZE,
+      signal
+    });
+    if (page.cancelled || token !== state.listQueryToken) return;
+    const merged = existing.items.concat(page.items);
+    for (const item of page.items) setCachedStamp(item);
+    state.seriesLoadedPages.set(seriesKey, { total: page.total, items: merged, loading: false });
+    if (state.activeView === 'list' && state.listMode === 'series') {
+      renderSeriesGroupsDom($('series-list-container'));
+    }
+  } catch {
+    existing.loading = false;
+  }
 }
 
 // Form Management
@@ -760,14 +1582,16 @@ async function openNewStampForm(prefill = null) {
   $('field-sorozatNeve').value = prefill?.sorozatNeve || '';
 
   const tipusSelect = /** @type {HTMLSelectElement} */ ($('field-tipus'));
-  tipusSelect.value = prefill?.tipus && hasOption(tipusSelect, prefill.tipus)
-    ? prefill.tipus
-    : state.settings.types[0] || DEFAULT_TYPES[0];
+  tipusSelect.value =
+    prefill?.tipus && hasOption(tipusSelect, prefill.tipus)
+      ? prefill.tipus
+      : state.settings.types[0] || DEFAULT_TYPES[0];
 
   const allapotSelect = /** @type {HTMLSelectElement} */ ($('field-allapot'));
-  allapotSelect.value = prefill?.allapot && hasOption(allapotSelect, prefill.allapot)
-    ? prefill.allapot
-    : state.settings.conditions[0] || DEFAULT_CONDITIONS[0];
+  allapotSelect.value =
+    prefill?.allapot && hasOption(allapotSelect, prefill.allapot)
+      ? prefill.allapot
+      : state.settings.conditions[0] || DEFAULT_CONDITIONS[0];
 
   $('field-katalogusszam').value = prefill?.katalogusszam || '';
   $('field-blokkSorszam').value = prefill?.blokkSorszam || '';
@@ -776,7 +1600,7 @@ async function openNewStampForm(prefill = null) {
     prefill?.becsultErtek !== null && prefill?.becsultErtek !== undefined ? String(prefill.becsultErtek) : '';
   $('field-megjegyzes').value = prefill?.megjegyzes || '';
 
-  setActiveView('form');
+  setActiveView('form', { focusForm: true });
 }
 
 function hasOption(selectEl, value) {
@@ -784,8 +1608,11 @@ function hasOption(selectEl, value) {
 }
 
 async function openEditStampForm(stampId) {
-  const stamp = state.stamps.find((s) => s.id === stampId);
-  if (!stamp) return;
+  const stamp = await getCachedOrFetchStampById(stampId);
+  if (!stamp) {
+    showToast('A kiválasztott tétel nem található.');
+    return;
+  }
 
   populateSelectOptions();
   resetFormImagesState();
@@ -801,8 +1628,25 @@ async function openEditStampForm(stampId) {
   $('field-ev').value = stamp.ev || '';
   $('field-db').value = String(stamp.db || 1);
   $('field-sorozatNeve').value = stamp.sorozatNeve || '';
-  $('field-tipus').value = stamp.tipus || state.settings.types[0];
-  $('field-allapot').value = stamp.allapot || state.settings.conditions[0];
+
+  const tipusSelect = /** @type {HTMLSelectElement} */ ($('field-tipus'));
+  if (stamp.tipus && !hasOption(tipusSelect, stamp.tipus)) {
+    const opt = document.createElement('option');
+    opt.value = stamp.tipus;
+    opt.textContent = stamp.tipus;
+    tipusSelect.appendChild(opt);
+  }
+  tipusSelect.value = stamp.tipus || state.settings.types[0];
+
+  const allapotSelect = /** @type {HTMLSelectElement} */ ($('field-allapot'));
+  if (stamp.allapot && !hasOption(allapotSelect, stamp.allapot)) {
+    const opt = document.createElement('option');
+    opt.value = stamp.allapot;
+    opt.textContent = stamp.allapot;
+    allapotSelect.appendChild(opt);
+  }
+  allapotSelect.value = stamp.allapot || state.settings.conditions[0];
+
   $('field-katalogusszam').value = stamp.katalogusszam || '';
   $('field-blokkSorszam').value = stamp.blokkSorszam || '';
   $('field-hely').value = stamp.hely || '';
@@ -810,10 +1654,11 @@ async function openEditStampForm(stampId) {
     stamp.becsultErtek !== null && stamp.becsultErtek !== undefined ? String(stamp.becsultErtek) : '';
   $('field-megjegyzes').value = stamp.megjegyzes || '';
 
-  setActiveView('form');
+  setActiveView('form', { focusForm: true });
 
   try {
     const imgs = await getImagesForStamp(stamp.uuid, stamp.id);
+    if (state.activeView !== 'form' || state.editingId !== stamp.id) return;
     if (imgs.front && imgs.front.blob) {
       state.frontPreviewUrl = URL.createObjectURL(imgs.front.blob);
       const kb = Math.round(imgs.front.blob.size / 1024);
@@ -915,9 +1760,11 @@ async function handleFormSubmit(e) {
     });
 
     invalidateThumbCache(saved.uuid || saved.id);
+    clearStampCaches();
+    state.seriesLoadedPages.clear();
     state.formDirty = false;
     resetFormImagesState();
-    await reloadStamps();
+    await refreshFacetsAndCounts();
     setActiveView('list');
     showToast(`Mentve: ${saved.id}`);
   } catch (err) {
@@ -935,27 +1782,48 @@ function cleanupDetailUrls() {
   state.detailObjectUrls = [];
 }
 
-function closeDetailModal() {
-  $('detail-modal').hidden = true;
+function closeDetailModal({ restoreFocus = true } = {}) {
+  const detailBody = $('detail-body');
+  if (detailBody) detailBody.classList.remove('has-photos');
   state.detailStampId = null;
+  state.detailStamp = null;
   cleanupDetailUrls();
+  closeManagedModal('detail-modal', {
+    restoreFocus,
+    fallbackFocusEl: $('stamp-list-container')
+  });
 }
 
 async function openDetailModal(stampId) {
-  const stamp = state.stamps.find((s) => s.id === stampId);
-  if (!stamp) return;
+  const stamp = await getCachedOrFetchStampById(stampId);
+  if (!stamp) {
+    showToast('A kiválasztott tétel nem található.');
+    return;
+  }
 
   cleanupDetailUrls();
   state.detailStampId = stamp.id;
+  state.detailStamp = stamp;
 
   $('detail-id').textContent = stamp.id;
   $('detail-title').textContent = stamp.megnevezes;
 
   const detailBody = $('detail-body');
+  detailBody.classList.remove('has-photos');
   detailBody.innerHTML = '<p class="muted-text">Adatok betöltése…</p>';
-  $('detail-modal').hidden = false;
+
+  openManagedModal('detail-modal', 'detail-close-btn', () => {
+    detailBody.classList.remove('has-photos');
+    state.detailStampId = null;
+    state.detailStamp = null;
+    cleanupDetailUrls();
+  });
 
   const imgs = await getImagesForStamp(stamp.uuid, stamp.id);
+  if (state.detailStampId !== stamp.id || $('detail-modal').hidden) {
+    return;
+  }
+
   const photoBlocks = [];
 
   if (imgs.front && imgs.front.blob) {
@@ -980,7 +1848,9 @@ async function openDetailModal(stampId) {
     `);
   }
 
-  const photosHtml = photoBlocks.length > 0 ? `<div class="detail-photos">${photoBlocks.join('')}</div>` : '';
+  const hasPhotos = photoBlocks.length > 0;
+  detailBody.classList.toggle('has-photos', hasPhotos);
+  const photosHtml = hasPhotos ? `<div class="detail-photos">${photoBlocks.join('')}</div>` : '';
 
   const fields = [
     { label: 'Év', value: stamp.ev || '—' },
@@ -1016,128 +1886,107 @@ async function openDetailModal(stampId) {
   detailBody.innerHTML = photosHtml + kvHtml;
 }
 
-// Summary View
+// Summary View (Streaming Cursor Aggregation — Zero Heap Explosion & Zero Blobs)
 async function renderSummaryView() {
-  const stamps = state.stamps;
-  const totalRecords = stamps.length;
-  let totalPieces = 0;
-  let mintPieces = 0; // postatiszta
-  let usedPieces = 0; // pecsétes
-  let totalValue = 0;
-  const seriesSet = new Set();
-
-  /** @type {Map<string, { records: number, pieces: number }>} */
-  const byCondition = new Map();
-  /** @type {Map<string, { records: number, pieces: number }>} */
-  const byType = new Map();
-
-  for (const s of stamps) {
-    const qty = Math.max(1, Number(s.db) || 1);
-    totalPieces += qty;
-
-    const cond = String(s.allapot || 'egyéb').trim();
-    const condNorm = cond.toLowerCase();
-    if (condNorm === 'postatiszta') mintPieces += qty;
-    if (condNorm === 'pecsétes' || condNorm === 'pecsetes') usedPieces += qty;
-
-    const cEntry = byCondition.get(cond) || { records: 0, pieces: 0 };
-    cEntry.records += 1;
-    cEntry.pieces += qty;
-    byCondition.set(cond, cEntry);
-
-    const typ = String(s.tipus || 'egyéb').trim();
-    const tEntry = byType.get(typ) || { records: 0, pieces: 0 };
-    tEntry.records += 1;
-    tEntry.pieces += qty;
-    byType.set(typ, tEntry);
-
-    if (s.sorozatNeve && String(s.sorozatNeve).trim()) {
-      seriesSet.add(String(s.sorozatNeve).trim());
-    }
-
-    if (s.becsultErtek !== null && s.becsultErtek !== undefined && !Number.isNaN(Number(s.becsultErtek))) {
-      totalValue += Number(s.becsultErtek);
-    }
+  if (state.summaryAbort) {
+    state.summaryAbort.abort();
   }
+  const controller = new AbortController();
+  state.summaryAbort = controller;
 
-  let stampsWithImagesCount = 0;
-  try {
-    const imgs = await getAllImages();
-    const refs = new Set(imgs.map((i) => i.stampUuid || i.stampId));
-    stampsWithImagesCount = refs.size;
-  } catch {
-    stampsWithImagesCount = 0;
-  }
-
-  $('summary-kpis').innerHTML = `
-    <div class="kpi-card">
-      <div class="kpi-label">Összes darab</div>
-      <div class="kpi-value">${formatNumber(totalPieces)}</div>
-      <div class="kpi-sub">db bélyeg</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Tételek száma</div>
-      <div class="kpi-value">${formatNumber(totalRecords)}</div>
-      <div class="kpi-sub">nyilvántartott rekord</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Postatiszta</div>
-      <div class="kpi-value">${formatNumber(mintPieces)}</div>
-      <div class="kpi-sub">${totalPieces ? Math.round((mintPieces / totalPieces) * 100) : 0}% az összesből</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Pecsétes</div>
-      <div class="kpi-value">${formatNumber(usedPieces)}</div>
-      <div class="kpi-sub">${totalPieces ? Math.round((usedPieces / totalPieces) * 100) : 0}% az összesből</div>
-    </div>
-  `;
-
-  $('summary-secondary').innerHTML = `
-    <div class="secondary-kpi-item">Sorozatok száma: <strong>${formatNumber(seriesSet.size)}</strong></div>
-    <div class="secondary-kpi-item">Fényképpel ellátva: <strong>${formatNumber(stampsWithImagesCount)} / ${formatNumber(totalRecords)}</strong> tétel</div>
-    <div class="secondary-kpi-item">Becsült összérték: <strong>${formatNumber(Math.round(totalValue))} Ft</strong></div>
-  `;
-
-  const renderBreakdownCard = (title, map) => {
-    const entries = Array.from(map.entries()).sort((a, b) => b[1].pieces - a[1].pieces);
-    const body =
-      entries.length === 0
-        ? '<p class="muted-text">Még nincs adat az összesítéshez.</p>'
-        : `<ul class="breakdown-list">
-            ${entries
-              .map(([label, stats]) => {
-                const pct = totalPieces > 0 ? Math.round((stats.pieces / totalPieces) * 100) : 0;
-                return `
-                  <li class="breakdown-row">
-                    <div class="breakdown-row-top">
-                      <span>${escapeHtml(label)}</span>
-                      <span class="breakdown-row-nums">${formatNumber(stats.pieces)} db (${formatNumber(stats.records)} tétel · ${pct}%)</span>
-                    </div>
-                    <div class="progress-track" aria-hidden="true">
-                      <div class="progress-fill" data-pct="${Math.max(0, Math.min(100, pct))}"></div>
-                    </div>
-                  </li>
-                `;
-              })
-              .join('')}
-          </ul>`;
-
-    return `
-      <article class="breakdown-card">
-        <h2 class="card-heading">${escapeHtml(title)}</h2>
-        ${body}
-      </article>
-    `;
-  };
-
+  const kpiEl = $('summary-kpis');
+  const secEl = $('summary-secondary');
   const breakdownsEl = $('summary-breakdowns');
-  breakdownsEl.innerHTML =
-    renderBreakdownCard('Megoszlás állapot szerint', byCondition) +
-    renderBreakdownCard('Megoszlás típus szerint', byType);
-  breakdownsEl.querySelectorAll('.progress-fill[data-pct]').forEach((el) => {
-    const pct = Number(el.getAttribute('data-pct')) || 0;
-    /** @type {HTMLElement} */ (el).style.width = `${Math.max(0, Math.min(100, pct))}%`;
-  });
+
+  try {
+    const summary = await getCollectionSummary({ signal: controller.signal });
+    if (!summary || controller.signal.aborted || state.activeView !== 'summary') return;
+
+    const {
+      totalRecords,
+      totalPieces,
+      mintPieces,
+      usedPieces,
+      totalValue,
+      seriesCount,
+      stampsWithImagesCount,
+      byCondition,
+      byType
+    } = summary;
+
+    kpiEl.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">Összes darab</div>
+        <div class="kpi-value">${formatNumber(totalPieces)}</div>
+        <div class="kpi-sub">db bélyeg</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tételek száma</div>
+        <div class="kpi-value">${formatNumber(totalRecords)}</div>
+        <div class="kpi-sub">nyilvántartott rekord</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Postatiszta</div>
+        <div class="kpi-value">${formatNumber(mintPieces)}</div>
+        <div class="kpi-sub">${totalPieces ? Math.round((mintPieces / totalPieces) * 100) : 0}% az összesből</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Pecsétes</div>
+        <div class="kpi-value">${formatNumber(usedPieces)}</div>
+        <div class="kpi-sub">${totalPieces ? Math.round((usedPieces / totalPieces) * 100) : 0}% az összesből</div>
+      </div>
+    `;
+
+    secEl.innerHTML = `
+      <div class="secondary-kpi-item">Sorozatok száma: <strong>${formatNumber(seriesCount)}</strong></div>
+      <div class="secondary-kpi-item">Fényképpel ellátva: <strong>${formatNumber(stampsWithImagesCount)} / ${formatNumber(totalRecords)}</strong> tétel</div>
+      <div class="secondary-kpi-item">Becsült összérték: <strong>${formatNumber(Math.round(totalValue))} Ft</strong></div>
+    `;
+
+    const renderBreakdownCard = (title, map) => {
+      const entries = Array.from(map.entries()).sort((a, b) => b[1].pieces - a[1].pieces);
+      const body =
+        entries.length === 0
+          ? '<p class="muted-text">Még nincs adat az összesítéshez.</p>'
+          : `<ul class="breakdown-list">
+              ${entries
+                .map(([label, stats]) => {
+                  const pct = totalPieces > 0 ? Math.round((stats.pieces / totalPieces) * 100) : 0;
+                  return `
+                    <li class="breakdown-row">
+                      <div class="breakdown-row-top">
+                        <span>${escapeHtml(label)}</span>
+                        <span class="breakdown-row-nums">${formatNumber(stats.pieces)} db (${formatNumber(stats.records)} tétel · ${pct}%)</span>
+                      </div>
+                      <div class="progress-track" aria-hidden="true">
+                        <div class="progress-fill" data-pct="${Math.max(0, Math.min(100, pct))}"></div>
+                      </div>
+                    </li>
+                  `;
+                })
+                .join('')}
+            </ul>`;
+
+      return `
+        <article class="breakdown-card">
+          <h2 class="card-heading">${escapeHtml(title)}</h2>
+          ${body}
+        </article>
+      `;
+    };
+
+    breakdownsEl.innerHTML =
+      renderBreakdownCard('Megoszlás állapot szerint', byCondition) +
+      renderBreakdownCard('Megoszlás típus szerint', byType);
+    breakdownsEl.querySelectorAll('.progress-fill[data-pct]').forEach((el) => {
+      const pct = Number(el.getAttribute('data-pct')) || 0;
+      /** @type {HTMLElement} */ (el).style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    });
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      showToast(err instanceof Error ? err.message : 'Hiba az összesítő számításakor.');
+    }
+  }
 }
 
 // Settings View
@@ -1244,7 +2093,7 @@ async function triggerPwaInstall() {
       showToast('Az alkalmazás telepítése elindult.');
     }
   } else if (state.isIOS) {
-    $('ios-modal').hidden = false;
+    openIosModal();
   }
 }
 
@@ -1312,9 +2161,11 @@ async function runImport() {
     showToast('Importálás folyamatban…');
     const result = await importCollection({ csvFile, zipFile, replaceAll });
     clearAllThumbCache();
+    clearStampCaches();
+    state.seriesLoadedPages.clear();
     csvInput.value = '';
     zipInput.value = '';
-    await reloadStamps();
+    await reloadCatalogData();
     if (state.activeView === 'settings') renderSettingsView();
     showToast(`Import kész: ${result.importedCount} tétel, ${result.imageCount} kép.`);
   } catch (err) {
@@ -1324,13 +2175,12 @@ async function runImport() {
   }
 }
 
-async function reloadStamps() {
-  state.stamps = await getAllStamps();
-  updateBackupReminderBanner();
+async function reloadCatalogData() {
+  await refreshFacetsAndCounts();
   if (state.activeView === 'list') {
-    renderListView();
+    await executeListQuery();
   } else if (state.activeView === 'summary') {
-    renderSummaryView();
+    await renderSummaryView();
   }
 }
 
@@ -1338,8 +2188,14 @@ function updateOnlineStatus() {
   $('offline-indicator').hidden = navigator.onLine;
 }
 
+function switchListMode(mode) {
+  if (state.listMode === mode) return;
+  state.listMode = mode;
+  scheduleListQuery(true, { resetScroll: true });
+}
+
 function bindEvents() {
-  // Bottom Nav & Top New
+  // Navigation Rail / Sidebar / Bottom Nav & Top New
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.getAttribute('data-nav');
@@ -1362,75 +2218,105 @@ function bindEvents() {
     updateBackupReminderBanner();
   });
 
-  // Search, Filters & Sort
+  // Search (150ms debounced + abortable), Filters & Sort
   const searchInput = /** @type {HTMLInputElement} */ ($('search-input'));
   searchInput.addEventListener('input', () => {
     state.search = searchInput.value;
     $('search-clear-btn').hidden = !state.search;
-    renderListView();
+    scheduleListQuery(false, { resetScroll: true });
   });
 
   $('search-clear-btn').addEventListener('click', () => {
     state.search = '';
     searchInput.value = '';
     $('search-clear-btn').hidden = true;
-    renderListView();
+    scheduleListQuery(true, { resetScroll: true });
     searchInput.focus();
   });
 
   $('filter-type').addEventListener('change', (e) => {
     state.filterType = /** @type {HTMLSelectElement} */ (e.target).value;
-    renderListView();
+    scheduleListQuery(true, { resetScroll: true });
   });
 
   $('filter-condition').addEventListener('change', (e) => {
     state.filterCondition = /** @type {HTMLSelectElement} */ (e.target).value;
-    renderListView();
+    scheduleListQuery(true, { resetScroll: true });
   });
 
   $('filter-series').addEventListener('change', (e) => {
     state.filterSeries = /** @type {HTMLSelectElement} */ (e.target).value;
-    renderListView();
+    scheduleListQuery(true, { resetScroll: true });
   });
 
   $('sort-select').addEventListener('change', (e) => {
     state.sortBy = /** @type {HTMLSelectElement} */ (e.target).value;
-    renderListView();
+    scheduleListQuery(true, { resetScroll: true });
   });
 
   $('reset-filters-btn').addEventListener('click', resetAllFilters);
 
-  // List Mode Segmented Control
-  $('mode-items-btn').addEventListener('click', () => {
-    state.listMode = 'items';
-    renderListView();
-  });
+  // List Mode Segmented Control (Tablist with Roving Tabindex & Arrow/Home/End Navigation)
+  const itemsTab = $('mode-items-btn');
+  const seriesTab = $('mode-series-btn');
+  const tablistEl = itemsTab.closest('[role="tablist"]');
 
-  $('mode-series-btn').addEventListener('click', () => {
-    state.listMode = 'series';
-    renderListView();
-  });
+  itemsTab.addEventListener('click', () => switchListMode('items'));
+  seriesTab.addEventListener('click', () => switchListMode('series'));
+
+  if (tablistEl) {
+    tablistEl.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const nextMode = state.listMode === 'items' ? 'series' : 'items';
+        switchListMode(nextMode);
+        (nextMode === 'items' ? itemsTab : seriesTab).focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        switchListMode('items');
+        itemsTab.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        switchListMode('series');
+        seriesTab.focus();
+      }
+    });
+  }
 
   // Delegated clicks inside list & series views
   $('stamp-list-container').addEventListener('click', (e) => {
-    const card = /** @type {HTMLElement | null} */ (e.target).closest('[data-open-id]');
+    const card = /** @type {HTMLElement | null} */ (e.target)?.closest('[data-open-id]');
     if (card) {
       openDetailModal(card.getAttribute('data-open-id'));
     }
   });
 
-  $('series-list-container').addEventListener('click', (e) => {
+  $('series-list-container').addEventListener('click', async (e) => {
     const target = /** @type {HTMLElement} */ (e.target);
 
     const toggleBtn = target.closest('[data-toggle-series]');
     if (toggleBtn) {
       const key = toggleBtn.getAttribute('data-toggle-series');
+      if (!key) return;
       if (state.expandedSeries.has(key)) {
         state.expandedSeries.delete(key);
+        renderSeriesGroupsDom($('series-list-container'));
       } else {
         state.expandedSeries.add(key);
+        renderSeriesGroupsDom($('series-list-container'));
+        if (!state.seriesLoadedPages.has(key)) {
+          await loadMoreSeriesItems(key);
+        }
       }
-      renderListView();
+      return;
+    }
+
+    const loadMoreBtn = target.closest('[data-load-more-series]');
+    if (loadMoreBtn) {
+      const key = loadMoreBtn.getAttribute('data-load-more-series');
+      if (key) {
+        await loadMoreSeriesItems(key);
+      }
       return;
     }
 
@@ -1473,11 +2359,13 @@ function bindEvents() {
     const input = /** @type {HTMLInputElement} */ ($('field-db'));
     const val = Math.max(1, (parseInt(input.value, 10) || 1) - 1);
     input.value = String(val);
+    state.formDirty = true;
   });
   $('db-plus-btn').addEventListener('click', () => {
     const input = /** @type {HTMLInputElement} */ ($('field-db'));
     const val = Math.max(1, (parseInt(input.value, 10) || 1) + 1);
     input.value = String(val);
+    state.formDirty = true;
   });
 
   // Form submit, dirty tracking & cancel
@@ -1498,32 +2386,29 @@ function bindEvents() {
   $('form-cancel-top-btn').addEventListener('click', cancelForm);
 
   // Detail modal actions
-  $('detail-close-btn').addEventListener('click', closeDetailModal);
+  $('detail-close-btn').addEventListener('click', () => closeDetailModal({ restoreFocus: true }));
   $('detail-modal').addEventListener('click', (e) => {
     if (e.target === $('detail-modal')) {
-      closeDetailModal();
+      closeDetailModal({ restoreFocus: true });
       return;
     }
     const zoomBtn = /** @type {HTMLElement} */ (e.target).closest('[data-zoom-url]');
     if (zoomBtn) {
       const url = zoomBtn.getAttribute('data-zoom-url');
-      if (url) {
-        /** @type {HTMLImageElement} */ ($('lightbox-img')).src = url;
-        $('lightbox-modal').hidden = false;
-      }
+      if (url) openLightbox(url);
     }
   });
 
   $('detail-edit-btn').addEventListener('click', () => {
     const id = state.detailStampId;
-    closeDetailModal();
+    closeDetailModal({ restoreFocus: false });
     if (id) openEditStampForm(id);
   });
 
-  $('detail-copy-btn').addEventListener('click', () => {
+  $('detail-copy-btn').addEventListener('click', async () => {
     const id = state.detailStampId;
-    const source = state.stamps.find((s) => s.id === id);
-    closeDetailModal();
+    const source = state.detailStamp || (id ? await getCachedOrFetchStampById(id) : null);
+    closeDetailModal({ restoreFocus: false });
     if (source) {
       openNewStampForm({
         ev: source.ev,
@@ -1544,7 +2429,7 @@ function bindEvents() {
 
   $('detail-delete-btn').addEventListener('click', async () => {
     const id = state.detailStampId;
-    const stamp = state.stamps.find((s) => s.id === id);
+    const stamp = state.detailStamp || (id ? await getCachedOrFetchStampById(id) : null);
     if (!id || !stamp) return;
 
     const ok = await askConfirmation(
@@ -1557,8 +2442,19 @@ function bindEvents() {
     try {
       await deleteStampWithImages(id, stamp.uuid);
       invalidateThumbCache(stamp.uuid || id);
-      closeDetailModal();
-      await reloadStamps();
+      clearStampCaches();
+      state.seriesLoadedPages.clear();
+      closeDetailModal({ restoreFocus: false });
+      await reloadCatalogData();
+      window.requestAnimationFrame(() => {
+        if (state.matchedTotalCount > 0 && state.listMode === 'items') {
+          $('stamp-list-container')?.focus({ preventScroll: true });
+        } else if (state.totalCatalogCount === 0) {
+          $('empty-add-btn')?.focus({ preventScroll: true });
+        } else {
+          $('main-content')?.focus({ preventScroll: true });
+        }
+      });
       showToast(`Törölve: ${id}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Nem sikerült törölni a tételt.');
@@ -1566,21 +2462,17 @@ function bindEvents() {
   });
 
   // Confirmation modal
-  $('confirm-cancel-btn').addEventListener('click', () => closeConfirm(false));
-  $('confirm-ok-btn').addEventListener('click', () => closeConfirm(true));
+  $('confirm-cancel-btn').addEventListener('click', () => closeConfirm(false, true));
+  $('confirm-ok-btn').addEventListener('click', () => closeConfirm(true, true));
   $('confirm-modal').addEventListener('click', (e) => {
-    if (e.target === $('confirm-modal')) closeConfirm(false);
+    if (e.target === $('confirm-modal')) closeConfirm(false, true);
   });
 
   // Lightbox
-  $('lightbox-close-btn').addEventListener('click', () => {
-    $('lightbox-modal').hidden = true;
-    $('lightbox-img').removeAttribute('src');
-  });
+  $('lightbox-close-btn').addEventListener('click', closeLightbox);
   $('lightbox-modal').addEventListener('click', (e) => {
     if (e.target === $('lightbox-modal')) {
-      $('lightbox-modal').hidden = true;
-      $('lightbox-img').removeAttribute('src');
+      closeLightbox();
     }
   });
 
@@ -1697,28 +2589,53 @@ function bindEvents() {
   $('settings-install-btn').addEventListener('click', triggerPwaInstall);
   $('check-updates-btn').addEventListener('click', checkForUpdatesManually);
   $('update-apply-btn').addEventListener('click', applyWaitingUpdate);
-  $('settings-ios-guide-btn').addEventListener('click', () => {
-    $('ios-modal').hidden = false;
-  });
-  $('ios-close-btn').addEventListener('click', () => {
-    $('ios-modal').hidden = true;
-  });
+  $('settings-ios-guide-btn').addEventListener('click', openIosModal);
+  $('ios-close-btn').addEventListener('click', closeIosModal);
   $('ios-modal').addEventListener('click', (e) => {
-    if (e.target === $('ios-modal')) $('ios-modal').hidden = true;
+    if (e.target === $('ios-modal')) closeIosModal();
   });
 
-  // Escape closes modals
+  // Global keyboard handler: Escape & Modal Focus Trap (Tab / Shift+Tab)
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (!$('lightbox-modal').hidden) {
-      $('lightbox-modal').hidden = true;
-      $('lightbox-img').removeAttribute('src');
-    } else if (!$('confirm-modal').hidden) {
-      closeConfirm(false);
-    } else if (!$('ios-modal').hidden) {
-      $('ios-modal').hidden = true;
-    } else if (!$('detail-modal').hidden) {
-      closeDetailModal();
+    const topFrame = modalStack.length > 0 ? modalStack[modalStack.length - 1] : null;
+    if (!topFrame) return;
+
+    const topModal = $(topFrame.modalId);
+    if (!topModal || topModal.hidden) return;
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (topFrame.modalId === 'lightbox-modal') {
+        closeLightbox();
+      } else if (topFrame.modalId === 'confirm-modal') {
+        closeConfirm(false, true);
+      } else if (topFrame.modalId === 'ios-modal') {
+        closeIosModal();
+      } else if (topFrame.modalId === 'detail-modal') {
+        closeDetailModal({ restoreFocus: true });
+      }
+      return;
+    }
+
+    if (e.key === 'Tab') {
+      const focusables = getModalFocusableElements(topModal);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+
+      if (e.shiftKey) {
+        if (current === first || !topModal.contains(current)) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else if (current === last || !topModal.contains(current)) {
+        e.preventDefault();
+        first.focus({ preventScroll: true });
+      }
     }
   });
 
@@ -1736,7 +2653,7 @@ function resetAllFilters() {
   $('filter-type').value = '';
   $('filter-condition').value = '';
   $('filter-series').value = '';
-  renderListView();
+  scheduleListQuery(true, { resetScroll: true });
 }
 
 function isFormOpenOrDirty() {
@@ -1925,17 +2842,14 @@ function initPwa() {
         });
         attachRegistrationListeners(registration);
 
-        // Check on startup
         registration.update().catch(() => {});
 
-        // Check when returning to foreground
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible' && state.swRegistration) {
             state.swRegistration.update().catch(() => {});
           }
         });
 
-        // Check every 30 minutes
         window.setInterval(() => {
           if (state.swRegistration) {
             state.swRegistration.update().catch(() => {});
@@ -1958,7 +2872,7 @@ async function bootstrap() {
   try {
     await openDB();
     state.storageStatus = await requestPersistentStorage();
-    await reloadStamps();
+    await reloadCatalogData();
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Hiba az adatbázis inicializálásakor.');
   }

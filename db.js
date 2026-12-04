@@ -994,6 +994,727 @@ export async function getStampById(id) {
 }
 
 /**
+ * Returns total stamp count in O(1) without reading records.
+ * @returns {Promise<number>}
+ */
+export async function countStamps() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const req = tx.objectStore(STAMPS_STORE).count();
+    req.onsuccess = () => resolve(Number(req.result) || 0);
+    req.onerror = () => reject(req.error || new Error('Nem sikerült megszámolni a bélyegeket.'));
+  });
+}
+
+/**
+ * Reads unique filter facet values (types, conditions, series) strictly via
+ * IndexedDB key cursors ('nextunique') without deserializing stamp records.
+ * @returns {Promise<{ types: string[], conditions: string[], series: string[] }>}
+ */
+export async function getFilterFacets() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+
+    /** @type {Set<string>} */
+    const types = new Set();
+    /** @type {Set<string>} */
+    const conditions = new Set();
+    /** @type {Set<string>} */
+    const series = new Set();
+
+    const collectDistinctKeys = (indexName, targetSet) =>
+      new Promise((res, rej) => {
+        if (!store.indexNames.contains(indexName)) {
+          res();
+          return;
+        }
+        const index = store.index(indexName);
+        const req =
+          typeof index.openKeyCursor === 'function'
+            ? index.openKeyCursor(null, 'nextunique')
+            : index.openCursor(null, 'nextunique');
+
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            res();
+            return;
+          }
+          const val = String(cursor.key ?? '').trim();
+          if (val) targetSet.add(val);
+          cursor.continue();
+        };
+        req.onerror = () => rej(req.error);
+      });
+
+    Promise.all([
+      collectDistinctKeys('tipus', types),
+      collectDistinctKeys('allapot', conditions),
+      collectDistinctKeys('sorozatNeve', series)
+    ])
+      .then(() => {
+        resolve({
+          types: Array.from(types),
+          conditions: Array.from(conditions),
+          series: Array.from(series).sort((a, b) => a.localeCompare(b, 'hu'))
+        });
+      })
+      .catch(reject);
+  });
+}
+
+function matchesStampFilters(s, { searchLower = '', filterType = '', filterCondition = '', filterSeries = '' }) {
+  if (filterType && s.tipus !== filterType) return false;
+  if (filterCondition && s.allapot !== filterCondition) return false;
+  if (filterSeries && String(s.sorozatNeve || '').trim() !== filterSeries) return false;
+
+  if (searchLower) {
+    const haystack = [
+      s.id,
+      s.ev,
+      s.megnevezes,
+      s.sorozatNeve,
+      s.tipus,
+      s.allapot,
+      s.katalogusszam,
+      s.blokkSorszam,
+      s.hely,
+      s.megjegyzes
+    ]
+      .join(' ')
+      .toLowerCase();
+    if (!haystack.includes(searchLower)) return false;
+  }
+
+  return true;
+}
+
+function openNarrowedStampsCursor(stampsStore, { filterType = '', filterCondition = '', filterSeries = '' }) {
+  if (filterSeries && stampsStore.indexNames.contains('sorozatNeve')) {
+    return stampsStore.index('sorozatNeve').openCursor(IDBKeyRange.only(filterSeries));
+  }
+  if (filterType && stampsStore.indexNames.contains('tipus')) {
+    return stampsStore.index('tipus').openCursor(IDBKeyRange.only(filterType));
+  }
+  if (filterCondition && stampsStore.indexNames.contains('allapot')) {
+    return stampsStore.index('allapot').openCursor(IDBKeyRange.only(filterCondition));
+  }
+  return stampsStore.openCursor();
+}
+
+function extractCompactSortEntry(stamp, sortBy) {
+  let k;
+  switch (sortBy) {
+    case 'id-asc':
+    case 'id-desc':
+      k = parseIdSequence(stamp.id);
+      break;
+    case 'ev-asc': {
+      const y = parseInt(stamp.ev, 10);
+      k = Number.isNaN(y) ? 999999 : y;
+      break;
+    }
+    case 'ev-desc': {
+      const y = parseInt(stamp.ev, 10);
+      k = Number.isNaN(y) ? -1 : y;
+      break;
+    }
+    case 'nev-asc':
+      k = String(stamp.megnevezes || '');
+      break;
+    case 'ertek-desc': {
+      const n = Number(stamp.becsultErtek);
+      k = stamp.becsultErtek === null || stamp.becsultErtek === undefined || stamp.becsultErtek === '' || Number.isNaN(n)
+        ? -1
+        : n;
+      break;
+    }
+    case 'modositva-desc':
+    default:
+      k = String(stamp.modositva || '');
+      break;
+  }
+  return {
+    id: String(stamp.id),
+    k,
+    name: sortBy === 'ev-asc' || sortBy === 'ev-desc' ? String(stamp.megnevezes || '') : ''
+  };
+}
+
+function compareCompactSortEntries(a, b, sortBy) {
+  let cmp = 0;
+  switch (sortBy) {
+    case 'id-asc':
+      cmp = a.k - b.k;
+      break;
+    case 'id-desc':
+      cmp = b.k - a.k;
+      break;
+    case 'ev-asc':
+      cmp = a.k - b.k || String(a.name).localeCompare(String(b.name), 'hu');
+      break;
+    case 'ev-desc':
+      cmp = b.k - a.k || String(a.name).localeCompare(String(b.name), 'hu');
+      break;
+    case 'nev-asc':
+      cmp = String(a.k).localeCompare(String(b.k), 'hu');
+      break;
+    case 'ertek-desc':
+      cmp = b.k - a.k;
+      break;
+    case 'modositva-desc':
+    default:
+      cmp = String(b.k).localeCompare(String(a.k));
+      break;
+  }
+  if (cmp !== 0) return cmp;
+  // Deterministic tie-breaker for stable pagination
+  return parseIdSequence(a.id) - parseIdSequence(b.id) || a.id.localeCompare(b.id, 'hu');
+}
+
+/**
+ * Fetches a specific list of stamps by primary key inside ONE readonly transaction,
+ * preserving caller order. Used by the virtualized grid to hydrate only visible rows.
+ * @param {string[]} ids
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function getStampsByIds(ids) {
+  if (!Array.isArray(ids) || ids.length === 0) return [];
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    /** @type {Array<Record<string, any> | null>} */
+    const results = new Array(ids.length).fill(null);
+    let pending = ids.length;
+
+    ids.forEach((id, idx) => {
+      const req = store.get(id);
+      req.onsuccess = () => {
+        results[idx] = req.result || null;
+        pending -= 1;
+        if (pending === 0) {
+          resolve(results.filter(Boolean));
+        }
+      };
+      req.onerror = () => {
+        pending -= 1;
+        if (pending === 0) {
+          resolve(results.filter(Boolean));
+        }
+      };
+    });
+
+    tx.onerror = () => reject(tx.error || new Error('Nem sikerült beolvasni a kért tételeket.'));
+  });
+}
+
+/**
+ * Direct O(offset + limit) / O(limit) index cursor page fetch for default
+ * 'modositva-desc' unfiltered browsing (never calls getAll()).
+ * Supports optional AbortSignal for immediate cursor cancellation.
+ * @param {{ offset?: number, limit?: number, signal?: AbortSignal | null }} [options]
+ * @returns {Promise<{ cancelled: boolean, items: Array<Record<string, any>> }>}
+ */
+export async function fetchDirectModifiedPage({ offset = 0, limit = 60, signal = null } = {}) {
+  if (signal && signal.aborted) {
+    return { cancelled: true, items: [] };
+  }
+  const db = await openDB();
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const safeLimit = Math.max(1, Math.floor(limit));
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    const req = store.indexNames.contains('modositva')
+      ? store.index('modositva').openCursor(null, 'prev')
+      : store.openCursor(null, 'prev');
+
+    /** @type {Array<Record<string, any>>} */
+    const items = [];
+    let advanced = safeOffset === 0;
+    let settled = false;
+
+    const finish = (cancelled) => {
+      if (settled) return;
+      settled = true;
+      resolve({ cancelled, items: cancelled ? [] : items });
+    };
+
+    req.onsuccess = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(false);
+        return;
+      }
+      if (!advanced) {
+        advanced = true;
+        cursor.advance(safeOffset);
+        return;
+      }
+      items.push(cursor.value);
+      if (items.length >= safeLimit) {
+        finish(false);
+        return;
+      }
+      cursor.continue();
+    };
+
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(req.error || new Error('Kurzoros oldalbetöltés sikertelen.'));
+      }
+    };
+    tx.onabort = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+      } else if (!settled) {
+        settled = true;
+        reject(tx.error || new Error('Az adatlekérés megszakadt.'));
+      }
+    };
+  });
+}
+
+/**
+ * Streams through matching records via an IndexedDB cursor (narrowed by filter index
+ * whenever available) without retaining full stamp records in memory. Collects only
+ * minimal { id, k } sort keys + scalar totalPieces, and supports mid-scan cancellation.
+ * @param {{
+ *   search?: string,
+ *   filterType?: string,
+ *   filterCondition?: string,
+ *   filterSeries?: string,
+ *   sortBy?: string,
+ *   signal?: AbortSignal | null
+ * }} [query]
+ * @returns {Promise<{ cancelled: boolean, ids: string[], totalCount: number, totalPieces: number }>}
+ */
+export async function queryMatchedStampIds(query = {}) {
+  const {
+    search = '',
+    filterType = '',
+    filterCondition = '',
+    filterSeries = '',
+    sortBy = 'modositva-desc',
+    signal = null
+  } = query;
+
+  if (signal && signal.aborted) {
+    return { cancelled: true, ids: [], totalCount: 0, totalPieces: 0 };
+  }
+
+  const db = await openDB();
+  const searchLower = String(search || '').trim().toLowerCase();
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    const req = openNarrowedStampsCursor(store, { filterType, filterCondition, filterSeries });
+
+    /** @type {Array<{ id: string, k: any, name: string }>} */
+    const compact = [];
+    let totalPieces = 0;
+    let settled = false;
+
+    const finish = (cancelled) => {
+      if (settled) return;
+      settled = true;
+      if (cancelled) {
+        resolve({ cancelled: true, ids: [], totalCount: 0, totalPieces: 0 });
+        return;
+      }
+      compact.sort((a, b) => compareCompactSortEntries(a, b, sortBy));
+      const ids = compact.map((entry) => entry.id);
+      resolve({
+        cancelled: false,
+        ids,
+        totalCount: ids.length,
+        totalPieces
+      });
+    };
+
+    req.onsuccess = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(false);
+        return;
+      }
+      const val = cursor.value;
+      if (val && matchesStampFilters(val, { searchLower, filterType, filterCondition, filterSeries })) {
+        totalPieces += Math.max(1, Number(val.db) || 1);
+        compact.push(extractCompactSortEntry(val, sortBy));
+      }
+      cursor.continue();
+    };
+
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(req.error || new Error('Kurzoros keresés sikertelen.'));
+      }
+    };
+    tx.onabort = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+      } else if (!settled) {
+        settled = true;
+        reject(tx.error || new Error('A keresési tranzakció megszakadt.'));
+      }
+    };
+  });
+}
+
+/**
+ * Streams matching stamps to compute lightweight per-series summary headers without
+ * keeping stamp objects in memory.
+ * @param {{
+ *   search?: string,
+ *   filterType?: string,
+ *   filterCondition?: string,
+ *   filterSeries?: string,
+ *   signal?: AbortSignal | null
+ * }} [query]
+ */
+export async function getSeriesGroupsSummary(query = {}) {
+  const {
+    search = '',
+    filterType = '',
+    filterCondition = '',
+    filterSeries = '',
+    signal = null
+  } = query;
+
+  if (signal && signal.aborted) {
+    return { cancelled: true, groups: [], totalCount: 0, totalPieces: 0 };
+  }
+
+  const db = await openDB();
+  const searchLower = String(search || '').trim().toLowerCase();
+  const UNGROUPED_KEY = '__NO_SERIES__';
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    const req = openNarrowedStampsCursor(store, { filterType, filterCondition, filterSeries });
+
+    /** @type {Map<string, { key: string, count: number, totalDb: number, minYear: number | null, maxYear: number | null }>} */
+    const map = new Map();
+    let totalCount = 0;
+    let totalPieces = 0;
+    let settled = false;
+
+    const finish = (cancelled) => {
+      if (settled) return;
+      settled = true;
+      if (cancelled) {
+        resolve({ cancelled: true, groups: [], totalCount: 0, totalPieces: 0 });
+        return;
+      }
+      const keys = Array.from(map.keys()).sort((a, b) => {
+        if (a === UNGROUPED_KEY) return 1;
+        if (b === UNGROUPED_KEY) return -1;
+        return a.localeCompare(b, 'hu');
+      });
+      const groups = keys.map((k) => {
+        const g = map.get(k);
+        const yearSpan =
+          g.minYear !== null && g.maxYear !== null
+            ? g.minYear === g.maxYear
+              ? `${g.minYear}`
+              : `${g.minYear}–${g.maxYear}`
+            : '';
+        return {
+          key: g.key,
+          displayName: g.key === UNGROUPED_KEY ? 'Sorozat nélküli tételek' : g.key,
+          count: g.count,
+          totalDb: g.totalDb,
+          yearSpan
+        };
+      });
+      resolve({ cancelled: false, groups, totalCount, totalPieces });
+    };
+
+    req.onsuccess = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(false);
+        return;
+      }
+      const val = cursor.value;
+      if (val && matchesStampFilters(val, { searchLower, filterType, filterCondition, filterSeries })) {
+        const qty = Math.max(1, Number(val.db) || 1);
+        totalCount += 1;
+        totalPieces += qty;
+
+        const key = String(val.sorozatNeve || '').trim() || UNGROUPED_KEY;
+        let entry = map.get(key);
+        if (!entry) {
+          entry = { key, count: 0, totalDb: 0, minYear: null, maxYear: null };
+          map.set(key, entry);
+        }
+        entry.count += 1;
+        entry.totalDb += qty;
+        const yr = parseInt(val.ev, 10);
+        if (!Number.isNaN(yr)) {
+          entry.minYear = entry.minYear === null ? yr : Math.min(entry.minYear, yr);
+          entry.maxYear = entry.maxYear === null ? yr : Math.max(entry.maxYear, yr);
+        }
+      }
+      cursor.continue();
+    };
+
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(req.error || new Error('Sorozatok összesítése sikertelen.'));
+      }
+    };
+    tx.onabort = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+      } else if (!settled) {
+        settled = true;
+        reject(tx.error || new Error('A sorozat-lekérdezés megszakadt.'));
+      }
+    };
+  });
+}
+
+/**
+ * Fetches a paginated slice of items belonging to ONE series group via IndexedDB cursor.
+ */
+export async function getSeriesItemsPage({
+  seriesKey,
+  search = '',
+  filterType = '',
+  filterCondition = '',
+  filterSeries = '',
+  sortBy = 'modositva-desc',
+  offset = 0,
+  limit = 50,
+  signal = null
+}) {
+  if (signal && signal.aborted) {
+    return { cancelled: true, total: 0, items: [] };
+  }
+  const db = await openDB();
+  const UNGROUPED_KEY = '__NO_SERIES__';
+  const targetSeries = seriesKey === UNGROUPED_KEY ? '' : String(seriesKey || '').trim();
+  const searchLower = String(search || '').trim().toLowerCase();
+
+  const matchingCompact = await new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    const req =
+      targetSeries !== '' && store.indexNames.contains('sorozatNeve')
+        ? store.index('sorozatNeve').openCursor(IDBKeyRange.only(targetSeries))
+        : store.openCursor();
+
+    /** @type {Array<{ id: string, k: any, name: string }>} */
+    const compact = [];
+    let settled = false;
+
+    const finish = (cancelled) => {
+      if (settled) return;
+      settled = true;
+      if (cancelled) {
+        resolve(null);
+        return;
+      }
+      compact.sort((a, b) => compareCompactSortEntries(a, b, sortBy));
+      resolve(compact);
+    };
+
+    req.onsuccess = () => {
+      if (signal && signal.aborted) {
+        finish(true);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(false);
+        return;
+      }
+      const val = cursor.value;
+      if (val) {
+        const recSeries = String(val.sorozatNeve || '').trim();
+        if (recSeries === targetSeries && matchesStampFilters(val, { searchLower, filterType, filterCondition, filterSeries })) {
+          compact.push(extractCompactSortEntry(val, sortBy));
+        }
+      }
+      cursor.continue();
+    };
+
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(req.error || new Error('Sorozat tételeinek betöltése sikertelen.'));
+      }
+    };
+  });
+
+  if (!matchingCompact || (signal && signal.aborted)) {
+    return { cancelled: true, total: 0, items: [] };
+  }
+
+  const sliceIds = matchingCompact.slice(offset, offset + limit).map((e) => e.id);
+  const items = await getStampsByIds(sliceIds);
+  return { cancelled: false, total: matchingCompact.length, items };
+}
+
+/**
+ * Computes full collection statistics strictly via streaming IndexedDB cursors
+ * without loading full stamp records or image Blobs into memory.
+ * @param {{ signal?: AbortSignal | null }} [options]
+ */
+export async function getCollectionSummary({ signal = null } = {}) {
+  if (signal && signal.aborted) {
+    return null;
+  }
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readonly');
+    const stampsStore = tx.objectStore(STAMPS_STORE);
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+
+    let totalRecords = 0;
+    let totalPieces = 0;
+    let mintPieces = 0;
+    let usedPieces = 0;
+    let totalValue = 0;
+    const seriesSet = new Set();
+    /** @type {Map<string, { records: number, pieces: number }>} */
+    const byCondition = new Map();
+    /** @type {Map<string, { records: number, pieces: number }>} */
+    const byType = new Map();
+    /** @type {Set<string>} */
+    const imageRefs = new Set();
+
+    let stampsDone = false;
+    let imagesDone = false;
+    let settled = false;
+
+    const tryFinish = (cancelled = false) => {
+      if (settled) return;
+      if (cancelled) {
+        settled = true;
+        resolve(null);
+        return;
+      }
+      if (stampsDone && imagesDone) {
+        settled = true;
+        resolve({
+          totalRecords,
+          totalPieces,
+          mintPieces,
+          usedPieces,
+          totalValue,
+          seriesCount: seriesSet.size,
+          stampsWithImagesCount: imageRefs.size,
+          byCondition,
+          byType
+        });
+      }
+    };
+
+    const stampsReq = stampsStore.openCursor();
+    stampsReq.onsuccess = () => {
+      if (signal && signal.aborted) {
+        tryFinish(true);
+        return;
+      }
+      const cursor = stampsReq.result;
+      if (!cursor) {
+        stampsDone = true;
+        tryFinish(false);
+        return;
+      }
+      const s = cursor.value;
+      if (s) {
+        totalRecords += 1;
+        const qty = Math.max(1, Number(s.db) || 1);
+        totalPieces += qty;
+
+        const cond = String(s.allapot || 'egyéb').trim();
+        const condNorm = cond.toLowerCase();
+        if (condNorm === 'postatiszta') mintPieces += qty;
+        if (condNorm === 'pecsétes' || condNorm === 'pecsetes') usedPieces += qty;
+
+        const cEntry = byCondition.get(cond) || { records: 0, pieces: 0 };
+        cEntry.records += 1;
+        cEntry.pieces += qty;
+        byCondition.set(cond, cEntry);
+
+        const typ = String(s.tipus || 'egyéb').trim();
+        const tEntry = byType.get(typ) || { records: 0, pieces: 0 };
+        tEntry.records += 1;
+        tEntry.pieces += qty;
+        byType.set(typ, tEntry);
+
+        if (s.sorozatNeve && String(s.sorozatNeve).trim()) {
+          seriesSet.add(String(s.sorozatNeve).trim());
+        }
+        if (s.becsultErtek !== null && s.becsultErtek !== undefined && !Number.isNaN(Number(s.becsultErtek))) {
+          totalValue += Number(s.becsultErtek);
+        }
+      }
+      cursor.continue();
+    };
+    stampsReq.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(stampsReq.error || new Error('Összesítés olvasása sikertelen.'));
+      }
+    };
+
+    // Count unique photographed stamps via key cursor ONLY (zero Blob reads!)
+    const imgKeyReq =
+      typeof imagesStore.openKeyCursor === 'function'
+        ? imagesStore.openKeyCursor()
+        : imagesStore.openCursor();
+
+    imgKeyReq.onsuccess = () => {
+      if (signal && signal.aborted) {
+        tryFinish(true);
+        return;
+      }
+      const cursor = imgKeyReq.result;
+      if (!cursor) {
+        imagesDone = true;
+        tryFinish(false);
+        return;
+      }
+      const pk = String(cursor.primaryKey ?? cursor.key ?? '');
+      const ownerKey = pk.replace(/_(front|back)$/, '');
+      if (ownerKey) imageRefs.add(ownerKey);
+      cursor.continue();
+    };
+    imgKeyReq.onerror = () => {
+      imagesDone = true;
+      tryFinish(false);
+    };
+  });
+}
+
+/**
  * Returns front and back image records for a stampUuid (with stampId fallback).
  * @param {string} stampUuid
  * @param {string | null} [stampId]

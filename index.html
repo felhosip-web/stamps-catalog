@@ -39,6 +39,7 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
+    <a href="#main-content" class="skip-link">Ugrás a tartalomhoz</a>
     <div id="app" class="app-shell">
       <header class="top-bar">
         <div class="top-bar-inner">
@@ -87,7 +88,7 @@
           <div class="section-header">
             <div>
               <h1 id="heading-list" class="page-title">Gyűjtemény</h1>
-              <p id="list-subtitle" class="page-subtitle">0 tétel · 0 db</p>
+              <p id="list-subtitle" class="page-subtitle" aria-live="polite">0 tétel · 0 db</p>
             </div>
             <div class="segmented" role="tablist" aria-label="Nézet választása">
               <button
@@ -96,6 +97,7 @@
                 class="segmented-btn is-active"
                 role="tab"
                 aria-selected="true"
+                tabindex="0"
               >
                 Tételek
               </button>
@@ -105,6 +107,7 @@
                 class="segmented-btn"
                 role="tab"
                 aria-selected="false"
+                tabindex="-1"
               >
                 Sorozatok
               </button>
@@ -113,6 +116,7 @@
 
           <div class="toolbar">
             <div class="search-wrap">
+              <label for="search-input" class="sr-only">Keresés a gyűjteményben</label>
               <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <circle cx="11" cy="11" r="8" />
                 <path d="m21 21-4.3-4.3" />
@@ -168,7 +172,7 @@
             </div>
           </div>
 
-          <div id="stamp-list-container" class="stamp-grid" aria-live="polite"></div>
+          <div id="stamp-list-container" class="stamp-list-host" tabindex="-1"></div>
           <div id="series-list-container" class="series-list" hidden></div>
 
           <div id="empty-state" class="empty-state" hidden>
@@ -482,6 +486,7 @@
                 </div>
                 <ul id="settings-types-list" class="editable-list"></ul>
                 <form id="add-type-form" class="inline-add-form">
+                  <label for="new-type-input" class="sr-only">Új típus neve</label>
                   <input type="text" id="new-type-input" class="input" placeholder="Új típus neve…" required />
                   <button type="submit" class="btn btn-secondary">Hozzáadás</button>
                 </form>
@@ -494,6 +499,7 @@
                 </div>
                 <ul id="settings-conditions-list" class="editable-list"></ul>
                 <form id="add-condition-form" class="inline-add-form">
+                  <label for="new-condition-input" class="sr-only">Új állapot neve</label>
                   <input type="text" id="new-condition-input" class="input" placeholder="Új állapot neve…" required />
                   <button type="submit" class="btn btn-secondary">Hozzáadás</button>
                 </form>
