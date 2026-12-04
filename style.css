@@ -906,6 +906,7 @@ body {
 }
 
 .photo-preview-box {
+  position: relative;
   height: 170px;
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-sm);
@@ -914,6 +915,7 @@ body {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
 
 .photo-preview-img {
@@ -925,6 +927,40 @@ body {
 .photo-placeholder {
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.photo-drop-badge {
+  position: absolute;
+  inset: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: color-mix(in srgb, var(--surface) 92%, var(--accent-soft));
+  border: 1.5px dashed var(--accent);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.photo-slot.is-drag-over .photo-preview-box {
+  border-color: var(--accent);
+  border-width: 2px;
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.photo-slot.is-drag-over .photo-drop-badge {
+  opacity: 1;
+}
+
+.desktop-drop-hint {
+  display: none;
 }
 
 .photo-buttons {
@@ -1141,11 +1177,23 @@ body {
   max-width: 100%;
 }
 
+.import-dropzone {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.desktop-import-drop-banner {
+  display: none;
+}
+
 .import-inputs {
   display: grid;
   grid-template-columns: 1fr;
   gap: 10px;
-  margin-bottom: 12px;
 }
 
 .file-picker-box {
@@ -1158,6 +1206,86 @@ body {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.file-picker-box.is-drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.import-dropzone.is-drag-over {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.import-dropzone.is-drag-over .desktop-import-drop-banner {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--surface) 80%, var(--accent-soft));
+  color: var(--accent);
+}
+
+.import-selection-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+
+.import-selection-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.import-clear-btn {
+  min-height: 32px;
+  padding: 4px 6px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .desktop-drop-hint {
+    display: block;
+  }
+
+  .desktop-import-drop-banner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+  }
+
+  .drop-banner-icon {
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    color: var(--accent);
+  }
+
+  .drop-banner-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    font-size: 13px;
+  }
+
+  .drop-banner-copy span {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
 }
 
 .file-input {

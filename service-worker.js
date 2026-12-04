@@ -6,6 +6,7 @@ const APP_SHELL = [
   './style.css',
   './app.js',
   './db.js',
+  './dnd.js',
   './export.js',
   './zip-worker.js',
   './version.js',

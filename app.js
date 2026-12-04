@@ -23,6 +23,15 @@ import {
   shouldShowBackupReminder
 } from './db.js';
 import { exportCollection, importCollection, validateCsvFileSize } from './export.js';
+import {
+  classifyAndValidateImportFiles,
+  classifyOutOfZoneDrop,
+  hasDraggedDirectory,
+  hasDraggedFiles,
+  validateImageUploadFile,
+  validateImportCsvFile,
+  validateImportZipFile
+} from './dnd.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -89,12 +98,21 @@ const state = {
   refreshing: false,
   formDirty: false,
 
+  // Form & import async/concurrency guards
+  photoLoadSeq: { front: 0, back: 0 },
+  importCsvFile: /** @type {File | null} */ (null),
+  importZipFile: /** @type {File | null} */ (null),
+  importInProgress: false,
+
   // Query concurrency guards
   listQueryToken: 0,
   activeListAbort: /** @type {AbortController | null} */ (null),
   searchDebounceTimer: /** @type {number | null} */ (null),
   summaryAbort: /** @type {AbortController | null} */ (null)
 };
+
+/** @type {HTMLElement | null} */
+let activeDropzoneEl = null;
 
 // Bounded LRU Stamp Cache (max 300 records)
 /** @type {Map<string, Record<string, any>>} */
@@ -541,6 +559,7 @@ async function resizeImageToJpeg(file, maxLongSide = 800, quality = 0.8) {
 
 // Navigation & View Switching
 function setActiveView(viewName, { focusForm = false } = {}) {
+  clearActiveDropzone();
   state.activeView = viewName;
 
   $('view-list').hidden = viewName !== 'list';
@@ -1524,6 +1543,8 @@ async function loadMoreSeriesItems(seriesKey) {
 
 // Form Management
 function resetFormImagesState() {
+  state.photoLoadSeq.front += 1;
+  state.photoLoadSeq.back += 1;
   if (state.frontPreviewUrl) URL.revokeObjectURL(state.frontPreviewUrl);
   if (state.backPreviewUrl) URL.revokeObjectURL(state.backPreviewUrl);
   state.frontAction = 'keep';
@@ -1676,13 +1697,25 @@ async function openEditStampForm(stampId) {
 
 async function handlePhotoSelected(side, file) {
   if (!file) return;
+  const targetSide = side === 'back' ? 'back' : 'front';
+  const token = ++state.photoLoadSeq[targetSide];
+
   try {
+    await validateImageUploadFile(file);
+    if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') return;
+
     showToast('Kép feldolgozása…');
     const { blob, width, height } = await resizeImageToJpeg(file, 800, 0.8);
+    if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') return;
+
     const kb = Math.max(1, Math.round(blob.size / 1024));
     const url = URL.createObjectURL(blob);
+    if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') {
+      URL.revokeObjectURL(url);
+      return;
+    }
 
-    if (side === 'front') {
+    if (targetSide === 'front') {
       if (state.frontPreviewUrl) URL.revokeObjectURL(state.frontPreviewUrl);
       state.frontAction = 'set';
       state.frontBlob = blob;
@@ -1695,14 +1728,16 @@ async function handlePhotoSelected(side, file) {
     }
 
     state.formDirty = true;
-    updatePhotoSlotUI(side, url, `${width}×${height} px · ${kb} KB`);
+    updatePhotoSlotUI(targetSide, url, `${width}×${height} px · ${kb} KB`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Nem sikerült feldolgozni a képet.');
   }
 }
 
 function removeFormPhoto(side) {
-  if (side === 'front') {
+  const targetSide = side === 'back' ? 'back' : 'front';
+  state.photoLoadSeq[targetSide] += 1;
+  if (targetSide === 'front') {
     if (state.frontPreviewUrl) URL.revokeObjectURL(state.frontPreviewUrl);
     state.frontAction = 'delete';
     state.frontBlob = null;
@@ -1718,7 +1753,7 @@ function removeFormPhoto(side) {
     $('back-file-input').value = '';
   }
   state.formDirty = true;
-  updatePhotoSlotUI(side, null, '');
+  updatePhotoSlotUI(targetSide, null, '');
 }
 
 async function handleFormSubmit(e) {
@@ -2122,11 +2157,105 @@ async function runExport({ includeCsv, includeZip }) {
   }
 }
 
+function formatShortFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function syncFileInputValue(inputEl, file) {
+  if (!inputEl) return;
+  if (!file) {
+    inputEl.value = '';
+    return;
+  }
+  if (typeof DataTransfer === 'function') {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      inputEl.files = dt.files;
+    } catch {
+      // Ignore browsers disallowing programmatic input.files assignment
+    }
+  }
+}
+
+function getEffectiveImportFiles() {
+  const csvInput = /** @type {HTMLInputElement | null} */ ($('import-csv-input'));
+  const zipInput = /** @type {HTMLInputElement | null} */ ($('import-zip-input'));
+  const csvFile =
+    state.importCsvFile || (csvInput?.files && csvInput.files[0] ? csvInput.files[0] : null);
+  const zipFile =
+    state.importZipFile || (zipInput?.files && zipInput.files[0] ? zipInput.files[0] : null);
+  return { csvFile, zipFile, csvInput, zipInput };
+}
+
+function renderImportSelectionSummary() {
+  const summaryEl = $('import-selection-summary');
+  const textEl = $('import-selection-text');
+  if (!summaryEl || !textEl) return;
+
+  const { csvFile, zipFile } = getEffectiveImportFiles();
+  const parts = [];
+  if (csvFile) {
+    parts.push(`CSV: ${csvFile.name || 'adatok.csv'} (${formatShortFileSize(csvFile.size)})`);
+  }
+  if (zipFile) {
+    parts.push(`ZIP: ${zipFile.name || 'kepek.zip'} (${formatShortFileSize(zipFile.size)})`);
+  }
+
+  if (parts.length === 0) {
+    textEl.textContent = '';
+    summaryEl.hidden = true;
+    return;
+  }
+
+  textEl.textContent = `Kijelölt fájlok: ${parts.join(' · ')}`;
+  summaryEl.hidden = false;
+}
+
+function clearImportSelection() {
+  const csvInput = /** @type {HTMLInputElement | null} */ ($('import-csv-input'));
+  const zipInput = /** @type {HTMLInputElement | null} */ ($('import-zip-input'));
+  state.importCsvFile = null;
+  state.importZipFile = null;
+  if (csvInput) csvInput.value = '';
+  if (zipInput) zipInput.value = '';
+  renderImportSelectionSummary();
+}
+
+function applyImportSelection({ csvFile = null, zipFile = null }, { replaceCsv = false, replaceZip = false } = {}) {
+  const csvInput = /** @type {HTMLInputElement | null} */ ($('import-csv-input'));
+  const zipInput = /** @type {HTMLInputElement | null} */ ($('import-zip-input'));
+
+  if (replaceCsv) {
+    state.importCsvFile = csvFile;
+    syncFileInputValue(csvInput, csvFile);
+  }
+  if (replaceZip) {
+    state.importZipFile = zipFile;
+    syncFileInputValue(zipInput, zipFile);
+  }
+
+  renderImportSelectionSummary();
+
+  const added = [];
+  if (csvFile) added.push(`CSV (${csvFile.name || 'adatok.csv'})`);
+  if (zipFile) added.push(`ZIP (${zipFile.name || 'kepek.zip'})`);
+  if (added.length > 0) {
+    showToast(`Importálásra kijelölve: ${added.join(' + ')}.`);
+  }
+}
+
 async function runImport() {
-  const csvInput = /** @type {HTMLInputElement} */ ($('import-csv-input'));
-  const zipInput = /** @type {HTMLInputElement} */ ($('import-zip-input'));
-  const csvFile = csvInput.files && csvInput.files[0] ? csvInput.files[0] : null;
-  const zipFile = zipInput.files && zipInput.files[0] ? zipInput.files[0] : null;
+  if (state.importInProgress) {
+    showToast('Egy importálás már folyamatban van.');
+    return;
+  }
+
+  const { csvFile, zipFile } = getEffectiveImportFiles();
 
   if (!csvFile && !zipFile) {
     showToast('Válassz legalább egy CSV vagy egy ZIP fájlt!');
@@ -2145,32 +2274,33 @@ async function runImport() {
   );
   const replaceAll = modeEl ? modeEl.value === 'replace' : false;
 
-  if (replaceAll) {
-    const ok = await askConfirmation(
-      'A teljes csere törli az összes jelenleg tárolt bélyeget és képet az importálás előtt. Biztosan folytatod?',
-      'Teljes csere',
-      'Adatok lecserélése'
-    );
-    if (!ok) return;
-  }
-
+  state.importInProgress = true;
   const btn = /** @type {HTMLButtonElement} */ ($('import-run-btn'));
   btn.disabled = true;
 
   try {
+    if (replaceAll) {
+      const ok = await askConfirmation(
+        'A teljes csere törli az összes jelenleg tárolt bélyeget és képet az importálás előtt. Biztosan folytatod?',
+        'Teljes csere',
+        'Adatok lecserélése'
+      );
+      if (!ok) return;
+    }
+
     showToast('Importálás folyamatban…');
     const result = await importCollection({ csvFile, zipFile, replaceAll });
     clearAllThumbCache();
     clearStampCaches();
     state.seriesLoadedPages.clear();
-    csvInput.value = '';
-    zipInput.value = '';
+    clearImportSelection();
     await reloadCatalogData();
     if (state.activeView === 'settings') renderSettingsView();
     showToast(`Import kész: ${result.importedCount} tétel, ${result.imageCount} kép.`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Sikertelen importálás.');
   } finally {
+    state.importInProgress = false;
     btn.disabled = false;
   }
 }
@@ -2481,6 +2611,49 @@ function bindEvents() {
   $('export-csv-btn').addEventListener('click', () => runExport({ includeCsv: true, includeZip: false }));
   $('export-zip-btn').addEventListener('click', () => runExport({ includeCsv: false, includeZip: true }));
   $('import-run-btn').addEventListener('click', runImport);
+  $('import-clear-btn')?.addEventListener('click', clearImportSelection);
+
+  $('import-csv-input').addEventListener('change', async (e) => {
+    const input = /** @type {HTMLInputElement} */ (e.target);
+    const file = input.files?.[0] || null;
+    if (!file) {
+      state.importCsvFile = null;
+      renderImportSelectionSummary();
+      return;
+    }
+    try {
+      await validateImportCsvFile(file);
+      state.importCsvFile = file;
+      renderImportSelectionSummary();
+    } catch (err) {
+      state.importCsvFile = null;
+      input.value = '';
+      renderImportSelectionSummary();
+      showToast(err instanceof Error ? err.message : 'Érvénytelen CSV fájl.');
+    }
+  });
+
+  $('import-zip-input').addEventListener('change', async (e) => {
+    const input = /** @type {HTMLInputElement} */ (e.target);
+    const file = input.files?.[0] || null;
+    if (!file) {
+      state.importZipFile = null;
+      renderImportSelectionSummary();
+      return;
+    }
+    try {
+      await validateImportZipFile(file);
+      state.importZipFile = file;
+      renderImportSelectionSummary();
+    } catch (err) {
+      state.importZipFile = null;
+      input.value = '';
+      renderImportSelectionSummary();
+      showToast(err instanceof Error ? err.message : 'Érvénytelen ZIP archívum.');
+    }
+  });
+
+  bindDesktopDragAndDrop();
 
   $('backup-reminder-days-select').addEventListener('change', (e) => {
     const days = Number(/** @type {HTMLSelectElement} */ (e.target).value);
@@ -2641,6 +2814,142 @@ function bindEvents() {
 
   window.addEventListener('online', updateOnlineStatus);
   window.addEventListener('offline', updateOnlineStatus);
+}
+
+function clearActiveDropzone() {
+  if (activeDropzoneEl) {
+    activeDropzoneEl.classList.remove('is-drag-over');
+    activeDropzoneEl = null;
+  }
+  document.querySelectorAll('.is-drag-over').forEach((el) => {
+    el.classList.remove('is-drag-over');
+  });
+}
+
+function setActiveDropzone(nextEl) {
+  if (activeDropzoneEl === nextEl) return;
+  if (activeDropzoneEl) {
+    activeDropzoneEl.classList.remove('is-drag-over');
+  }
+  activeDropzoneEl = nextEl || null;
+  if (activeDropzoneEl) {
+    activeDropzoneEl.classList.add('is-drag-over');
+  }
+}
+
+function getActiveDropzoneForEvent(target) {
+  if (modalStack.length > 0) return null;
+  const el = target instanceof Element ? target : null;
+  if (!el) return null;
+
+  if (state.activeView === 'form') {
+    return /** @type {HTMLElement | null} */ (el.closest('#front-photo-slot, #back-photo-slot'));
+  }
+
+  if (state.activeView === 'settings') {
+    return /** @type {HTMLElement | null} */ (
+      el.closest('#import-csv-box, #import-zip-box, #import-dropzone')
+    );
+  }
+
+  return null;
+}
+
+function bindDesktopDragAndDrop() {
+  document.addEventListener('dragenter', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    setActiveDropzone(getActiveDropzoneForEvent(e.target));
+  });
+
+  document.addEventListener('dragover', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    const zone = getActiveDropzoneForEvent(e.target);
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    setActiveDropzone(zone);
+  });
+
+  document.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget === null) {
+      clearActiveDropzone();
+    }
+  });
+
+  document.addEventListener('dragend', clearActiveDropzone);
+  window.addEventListener('blur', clearActiveDropzone);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearActiveDropzone();
+  });
+
+  document.addEventListener('drop', async (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+
+    const targetZone = getActiveDropzoneForEvent(e.target);
+    clearActiveDropzone();
+
+    const dt = e.dataTransfer;
+    if (hasDraggedDirectory(dt)) {
+      showToast('Mappák nem tölthetők fel — húzz be egyedi fájlokat.');
+      return;
+    }
+
+    if (modalStack.length > 0) {
+      showToast('Zárd be a megnyitott ablakot, mielőtt fájlt húzol be.');
+      return;
+    }
+
+    const files = dt?.files ? Array.from(dt.files) : [];
+    if (files.length === 0) {
+      showToast('Nem érkezett feldolgozható fájl.');
+      return;
+    }
+
+    if (!targetZone) {
+      const kind = classifyOutOfZoneDrop(files);
+      if (state.activeView === 'form') {
+        showToast('Húzd a képet közvetlenül az Előlap vagy a Hátoldal mezőbe.');
+      } else if (kind === 'import') {
+        showToast('Mentés visszatöltéséhez nyisd meg a Beállítások → Importálás részt.');
+      } else if (kind === 'image') {
+        showToast('Kép feltöltéséhez nyiss meg egy bélyeget szerkesztésre, vagy hozz létre új tételt.');
+      } else {
+        showToast('Nem támogatott fájl. Képeket az űrlapon, CSV/ZIP mentést a Beállításokban tölthetsz fel.');
+      }
+      return;
+    }
+
+    const zoneType = targetZone.getAttribute('data-dropzone');
+    if (zoneType === 'photo-front' || zoneType === 'photo-back') {
+      if (files.length > 1) {
+        showToast('Egyszerre csak egy képfájl húzható ebbe a mezőbe.');
+        return;
+      }
+      const side = zoneType === 'photo-back' ? 'back' : 'front';
+      await handlePhotoSelected(side, files[0]);
+      return;
+    }
+
+    if (zoneType === 'import-csv' || zoneType === 'import-zip' || zoneType === 'import-package') {
+      if (state.importInProgress) {
+        showToast('Egy importálás már folyamatban van.');
+        return;
+      }
+      const slot = zoneType === 'import-csv' ? 'csv' : zoneType === 'import-zip' ? 'zip' : 'package';
+      try {
+        const classified = await classifyAndValidateImportFiles(files, slot);
+        applyImportSelection(classified, {
+          replaceCsv: slot === 'csv' || Boolean(classified.csvFile),
+          replaceZip: slot === 'zip' || Boolean(classified.zipFile)
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Érvénytelen importfájl.');
+      }
+    }
+  });
 }
 
 function resetAllFilters() {
