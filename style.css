@@ -2174,6 +2174,19 @@ body {
     padding: 6px 8px;
   }
 
+  .import-clear-btn {
+    min-height: 44px;
+  }
+
+  .file-input {
+    min-height: 44px;
+    padding-block: 8px;
+  }
+
+  .file-input::file-selector-button {
+    min-height: 36px;
+  }
+
   .top-bar-actions {
     gap: 8px;
   }

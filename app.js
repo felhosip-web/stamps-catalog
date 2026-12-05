@@ -119,8 +119,10 @@ let activeDropzoneEl = null;
 const stampCache = new Map();
 /** @type {Map<number, string>} */
 const directIndexToId = new Map();
-/** @type {Set<string>} */
+/** @type {Set<number>} */
 const directIndexInFlight = new Set();
+/** @type {Set<string>} */
+const compactIdInFlight = new Set();
 
 function getCachedStamp(id) {
   if (!id || !stampCache.has(id)) return null;
@@ -147,6 +149,7 @@ function clearStampCaches() {
   stampCache.clear();
   directIndexToId.clear();
   directIndexInFlight.clear();
+  compactIdInFlight.clear();
 }
 
 async function getCachedOrFetchStampById(stampId) {
@@ -977,8 +980,28 @@ function createLoadingCardPlaceholder(idx) {
   return div;
 }
 
+function hasFetchableMissingInRange(startIdx, endIdx) {
+  if (endIdx < startIdx || state.matchedTotalCount <= 0) return false;
+  if (isDirectModifiedMode()) {
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      if (!getStampAtIndex(i) && !directIndexInFlight.has(i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!state.matchedIds) return false;
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const id = state.matchedIds[i];
+    if (id && !getCachedStamp(id) && !compactIdInFlight.has(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function ensureVirtualRangeLoaded(startIdx, endIdx, token = state.listQueryToken, signal = state.activeListAbort?.signal || null) {
-  if (endIdx < startIdx || state.matchedTotalCount <= 0) return;
+  if (endIdx < startIdx || state.matchedTotalCount <= 0) return false;
 
   if (isDirectModifiedMode()) {
     let minMissing = -1;
@@ -989,7 +1012,7 @@ async function ensureVirtualRangeLoaded(startIdx, endIdx, token = state.listQuer
         maxMissing = i;
       }
     }
-    if (minMissing === -1) return;
+    if (minMissing === -1) return false;
 
     const chunkStart = Math.max(0, minMissing - 8);
     const neededSpan = maxMissing - chunkStart + 16;
@@ -1000,42 +1023,48 @@ async function ensureVirtualRangeLoaded(startIdx, endIdx, token = state.listQuer
 
     try {
       const page = await fetchDirectModifiedPage({ offset: chunkStart, limit, signal });
-      if (page.cancelled || token !== state.listQueryToken) return;
+      if (page.cancelled || token !== state.listQueryToken) return false;
       page.items.forEach((item, offsetIdx) => {
         const absIdx = chunkStart + offsetIdx;
         directIndexToId.set(absIdx, String(item.id));
         setCachedStamp(item);
       });
+      return page.items.length > 0;
     } finally {
       for (let i = chunkStart; i < chunkStart + limit; i += 1) {
         directIndexInFlight.delete(i);
       }
     }
-    return;
   }
 
   // Compact ID index mode
-  if (!state.matchedIds) return;
+  if (!state.matchedIds) return false;
   const missingIds = [];
   for (let i = startIdx; i <= endIdx; i += 1) {
     const id = state.matchedIds[i];
-    if (id && !getCachedStamp(id)) {
+    if (id && !getCachedStamp(id) && !compactIdInFlight.has(id)) {
       missingIds.push(id);
     }
   }
-  if (missingIds.length === 0) return;
+  if (missingIds.length === 0) return false;
 
   const prefetchEnd = Math.min(state.matchedIds.length - 1, endIdx + 24);
   const prefetchIds = [...missingIds];
   for (let i = endIdx + 1; i <= prefetchEnd; i += 1) {
     const id = state.matchedIds[i];
-    if (id && !getCachedStamp(id)) prefetchIds.push(id);
+    if (id && !getCachedStamp(id) && !compactIdInFlight.has(id)) prefetchIds.push(id);
   }
 
-  const fetched = await getStampsByIds(prefetchIds);
-  if ((signal && signal.aborted) || token !== state.listQueryToken) return;
-  for (const item of fetched) {
-    setCachedStamp(item);
+  for (const id of prefetchIds) compactIdInFlight.add(id);
+  try {
+    const fetched = await getStampsByIds(prefetchIds);
+    if ((signal && signal.aborted) || token !== state.listQueryToken) return false;
+    for (const item of fetched) {
+      setCachedStamp(item);
+    }
+    return fetched.length > 0;
+  } finally {
+    for (const id of prefetchIds) compactIdInFlight.delete(id);
   }
 }
 
@@ -1064,12 +1093,10 @@ function renderVirtualWindow() {
   const desiredNodes = [];
   /** @type {Set<string>} */
   const keepIds = new Set();
-  let hasMissing = false;
 
   for (let idx = startIdx; idx <= endIdx; idx += 1) {
     const stamp = getStampAtIndex(idx);
     if (!stamp) {
-      hasMissing = true;
       desiredNodes.push(createLoadingCardPlaceholder(idx));
       continue;
     }
@@ -1130,9 +1157,10 @@ function renderVirtualWindow() {
   vgrid.renderedEndIdx = endIdx;
   evictThumbCacheIfNeeded();
 
-  if (hasMissing && !vgrid.hydratingRange) {
+  const hasFetchableMissing = hasFetchableMissingInRange(startIdx, endIdx);
+  if (hasFetchableMissing && !vgrid.hydratingRange) {
     hydrateRangeAsync(startIdx, endIdx);
-  } else if (hasMissing) {
+  } else if (hasFetchableMissing) {
     vgrid.pendingHydrationRange = { startIdx, endIdx };
   }
 }
@@ -1143,8 +1171,8 @@ async function hydrateRangeAsync(startIdx, endIdx) {
   const signal = state.activeListAbort?.signal || null;
 
   try {
-    await ensureVirtualRangeLoaded(startIdx, endIdx, token, signal);
-    if (token === state.listQueryToken && state.activeView === 'list' && state.listMode === 'items') {
+    const loaded = await ensureVirtualRangeLoaded(startIdx, endIdx, token, signal);
+    if (loaded && token === state.listQueryToken && state.activeView === 'list' && state.listMode === 'items') {
       renderVirtualWindow();
     }
   } catch {
@@ -1154,7 +1182,9 @@ async function hydrateRangeAsync(startIdx, endIdx) {
     if (vgrid.pendingHydrationRange && token === state.listQueryToken) {
       const next = vgrid.pendingHydrationRange;
       vgrid.pendingHydrationRange = null;
-      hydrateRangeAsync(next.startIdx, next.endIdx);
+      if (hasFetchableMissingInRange(next.startIdx, next.endIdx)) {
+        hydrateRangeAsync(next.startIdx, next.endIdx);
+      }
     }
   }
 }
@@ -1331,6 +1361,7 @@ async function executeListQuery() {
   state.activeListAbort = controller;
   const token = ++state.listQueryToken;
   const signal = controller.signal;
+  vgrid.pendingHydrationRange = null;
 
   try {
     if (state.listMode === 'items') {
