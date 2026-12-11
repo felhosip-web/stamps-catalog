@@ -1,10 +1,12 @@
+const APP_CACHE_PREFIX = 'belyegtar-';
 const VERSION = '__APP_VERSION__';
-const CACHE_NAME = `belyegtar-${VERSION}`;
+const CACHE_NAME = `${APP_CACHE_PREFIX}${VERSION}`;
 const APP_SHELL = [
   './',
   './index.html',
   './style.css',
   './app.js',
+  './pwa-install.js',
   './db.js',
   './dnd.js',
   './export.js',
@@ -18,13 +20,43 @@ const APP_SHELL = [
   './icons/apple-touch-icon.png'
 ];
 
+function isValidAssetResponse(pathname, response) {
+  if (!response) return false;
+  if (response.type === 'opaque') return true;
+  if (!response.ok) return false;
+
+  const ct = String(response.headers.get('content-type') || '').toLowerCase();
+  const lowerPath = String(pathname || '').toLowerCase();
+
+  if (/\.(png|jpe?g|gif|webp|svg|ico)$/.test(lowerPath)) {
+    return ct.startsWith('image/') && !ct.includes('text/html');
+  }
+  if (/\.(json|webmanifest)$/.test(lowerPath)) {
+    return (ct.includes('json') || ct.includes('manifest')) && !ct.includes('text/html');
+  }
+  if (/\.(js|mjs)$/.test(lowerPath)) {
+    return !ct.includes('text/html');
+  }
+  if (/\.css$/.test(lowerPath)) {
+    return ct.includes('text/css') || !ct.includes('text/html');
+  }
+  return true;
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return Promise.allSettled(
-        APP_SHELL.map((url) => cache.add(new Request(url, { cache: 'reload' })))
-      );
-    })
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(
+        APP_SHELL.map(async (entry) => {
+          const req = new Request(entry, { cache: 'reload' });
+          const res = await fetch(req);
+          const pathname = new URL(req.url).pathname;
+          if (isValidAssetResponse(pathname, res)) {
+            await cache.put(req, res);
+          }
+        })
+      )
+    )
   );
 });
 
@@ -44,7 +76,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_NAME)
+            .filter((key) => key.startsWith(APP_CACHE_PREFIX) && key !== CACHE_NAME)
             .map((key) => caches.delete(key))
         )
       )
@@ -69,12 +101,16 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('./index.html', { cacheName: CACHE_NAME }) || caches.match('./', { cacheName: CACHE_NAME }))
+        .catch(() =>
+          caches
+            .match('./index.html', { cacheName: CACHE_NAME })
+            .then((matched) => matched || caches.match('./', { cacheName: CACHE_NAME }))
+        )
     );
     return;
   }
 
-  // Same-origin assets & Google Fonts (no external JS/fflate CDN): stale-while-revalidate / cache-first
+  // Same-origin assets & Google Fonts (no external JS/fflate CDN)
   const isSameOrigin = url.origin === self.location.origin;
   const isFontCdnAsset =
     url.hostname === 'fonts.googleapis.com' ||
@@ -82,13 +118,32 @@ self.addEventListener('fetch', (event) => {
 
   if (!isSameOrigin && !isFontCdnAsset) return;
 
+  // Manifest and version metadata: network-first so updates reflect promptly while staying offline-capable
+  if (isSameOrigin && (url.pathname.endsWith('/manifest.json') || url.pathname.endsWith('/version.js'))) {
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
+          if (isValidAssetResponse(url.pathname, networkResponse)) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match(request, { cacheName: CACHE_NAME }))
+    );
+    return;
+  }
+
+  // Other same-origin assets & Google Fonts: cache-first with validated background revalidation
   event.respondWith(
     caches.match(request, { cacheName: CACHE_NAME }).then((cached) => {
       const fetchPromise = fetch(request)
         .then((networkResponse) => {
-          if (networkResponse && (networkResponse.ok || networkResponse.type === 'opaque')) {
-            const copy = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          if (!isSameOrigin || isValidAssetResponse(url.pathname, networkResponse)) {
+            if (networkResponse && (networkResponse.ok || networkResponse.type === 'opaque')) {
+              const copy = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+            }
           }
           return networkResponse;
         })

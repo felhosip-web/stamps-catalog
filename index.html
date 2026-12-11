@@ -625,15 +625,17 @@
       </div>
     </div>
 
-    <!-- iOS Install Guide Dialog -->
+    <!-- Shared PWA Install Guide Dialog -->
     <div id="ios-modal" class="modal-backdrop modal-center" role="dialog" aria-modal="true" aria-labelledby="ios-title" hidden>
       <div class="dialog-card">
         <h2 id="ios-title" class="dialog-title">Telepítés iPhone / iPad készülékre</h2>
-        <ol class="ios-steps">
+        <p id="install-guide-intro" class="dialog-message" hidden></p>
+        <ol id="install-guide-steps" class="ios-steps">
           <li>Nyisd meg az oldalt <strong>Safari</strong> böngészőben.</li>
           <li>Koppints a lenti <strong>Megosztás</strong> ikonra (négyzet felfelé mutató nyíllal).</li>
           <li>Görgess le, és válaszd a <strong>Főképernyőhöz adás</strong> menüpontot.</li>
         </ol>
+        <p id="install-guide-note" class="muted-text install-guide-note" hidden></p>
         <div class="dialog-actions">
           <button type="button" id="ios-close-btn" class="btn btn-primary">Értem</button>
         </div>

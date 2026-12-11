@@ -1665,6 +1665,11 @@ body {
   font-size: 14.5px;
 }
 
+.install-guide-note {
+  margin: -6px 0 18px;
+  line-height: 1.45;
+}
+
 /* Lightbox */
 .lightbox-backdrop {
   position: fixed;

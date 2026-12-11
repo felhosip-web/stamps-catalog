@@ -32,6 +32,13 @@ import {
   validateImportCsvFile,
   validateImportZipFile
 } from './dnd.js';
+import {
+  computePwaInstallUiState,
+  detectInstallPlatform,
+  executeInstallTrigger,
+  getInstallGuideContent,
+  isStandaloneDisplayMode
+} from './pwa-install.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -90,6 +97,7 @@ const state = {
   deferredInstallPrompt: /** @type {any} */ (null),
   isInstalled: false,
   isIOS: false,
+  installPlatform: /** @type {'ios' | 'android' | 'other'} */ ('other'),
   appVersion: getDisplayVersion(),
   swRegistration: /** @type {ServiceWorkerRegistration | null} */ (null),
   waitingWorker: /** @type {ServiceWorker | null} */ (null),
@@ -361,11 +369,48 @@ function closeLightbox() {
   closeManagedModal('lightbox-modal', { restoreFocus: true });
 }
 
-function openIosModal() {
+function renderInstallGuideModal(platform = state.installPlatform) {
+  const content = getInstallGuideContent(platform);
+  const titleEl = $('ios-title');
+  const introEl = $('install-guide-intro');
+  const stepsEl = $('install-guide-steps');
+  const noteEl = $('install-guide-note');
+
+  if (titleEl) {
+    titleEl.textContent = content.title;
+  }
+  if (introEl) {
+    introEl.textContent = content.intro;
+    introEl.hidden = !content.intro;
+  }
+  if (stepsEl) {
+    stepsEl.textContent = '';
+    for (const parts of content.steps) {
+      const li = document.createElement('li');
+      for (const part of parts) {
+        if (typeof part === 'string') {
+          li.appendChild(document.createTextNode(part));
+        } else if (part && typeof part.strong === 'string') {
+          const strong = document.createElement('strong');
+          strong.textContent = part.strong;
+          li.appendChild(strong);
+        }
+      }
+      stepsEl.appendChild(li);
+    }
+  }
+  if (noteEl) {
+    noteEl.textContent = content.note;
+    noteEl.hidden = !content.note;
+  }
+}
+
+function openInstallGuideModal(platform = state.installPlatform) {
+  renderInstallGuideModal(platform);
   openManagedModal('ios-modal', 'ios-close-btn');
 }
 
-function closeIosModal() {
+function closeInstallGuideModal() {
   closeManagedModal('ios-modal', { restoreFocus: true });
 }
 
@@ -2123,44 +2168,35 @@ function updatePwaInstallUI() {
   const iosBtn = $('settings-ios-guide-btn');
   const installedNote = $('pwa-installed-note');
 
-  if (state.isInstalled) {
-    topBtn.hidden = true;
-    settingsBtn.hidden = true;
-    iosBtn.hidden = true;
-    installedNote.hidden = false;
-    return;
+  const ui = computePwaInstallUiState({
+    isInstalled: state.isInstalled,
+    deferredInstallPrompt: state.deferredInstallPrompt,
+    platform: state.installPlatform
+  });
+
+  if (topBtn) {
+    topBtn.textContent = ui.topInstallLabel;
+    topBtn.hidden = !ui.showTopInstallBtn;
   }
-
-  installedNote.hidden = true;
-
-  if (state.deferredInstallPrompt) {
-    topBtn.hidden = false;
-    settingsBtn.hidden = false;
-    iosBtn.hidden = true;
-  } else if (state.isIOS) {
-    topBtn.hidden = false;
-    settingsBtn.hidden = true;
-    iosBtn.hidden = false;
-  } else {
-    topBtn.hidden = true;
-    settingsBtn.hidden = true;
-    iosBtn.hidden = true;
+  if (settingsBtn) {
+    settingsBtn.textContent = ui.settingsInstallLabel;
+    settingsBtn.hidden = !ui.showSettingsInstallBtn;
+  }
+  if (iosBtn) {
+    iosBtn.hidden = !ui.showSettingsIosGuideBtn;
+  }
+  if (installedNote) {
+    installedNote.hidden = !ui.showInstalledNote;
   }
 }
 
 async function triggerPwaInstall() {
-  if (state.deferredInstallPrompt) {
-    await state.deferredInstallPrompt.prompt();
-    const choice = await state.deferredInstallPrompt.userChoice;
-    if (choice && choice.outcome === 'accepted') {
-      state.isInstalled = true;
-      state.deferredInstallPrompt = null;
-      updatePwaInstallUI();
-      showToast('Az alkalmazás telepítése elindult.');
-    }
-  } else if (state.isIOS) {
-    openIosModal();
-  }
+  await executeInstallTrigger({
+    state,
+    openGuide: (platform) => openInstallGuideModal(platform),
+    updateUI: updatePwaInstallUI,
+    showToast
+  });
 }
 
 async function runExport({ includeCsv, includeZip }) {
@@ -2793,10 +2829,10 @@ function bindEvents() {
   $('settings-install-btn').addEventListener('click', triggerPwaInstall);
   $('check-updates-btn').addEventListener('click', checkForUpdatesManually);
   $('update-apply-btn').addEventListener('click', applyWaitingUpdate);
-  $('settings-ios-guide-btn').addEventListener('click', openIosModal);
-  $('ios-close-btn').addEventListener('click', closeIosModal);
+  $('settings-ios-guide-btn').addEventListener('click', () => openInstallGuideModal('ios'));
+  $('ios-close-btn').addEventListener('click', closeInstallGuideModal);
   $('ios-modal').addEventListener('click', (e) => {
-    if (e.target === $('ios-modal')) closeIosModal();
+    if (e.target === $('ios-modal')) closeInstallGuideModal();
   });
 
   // Global keyboard handler: Escape & Modal Focus Trap (Tab / Shift+Tab)
@@ -2814,7 +2850,7 @@ function bindEvents() {
       } else if (topFrame.modalId === 'confirm-modal') {
         closeConfirm(false, true);
       } else if (topFrame.modalId === 'ios-modal') {
-        closeIosModal();
+        closeInstallGuideModal();
       } else if (topFrame.modalId === 'detail-modal') {
         closeDetailModal({ restoreFocus: true });
       }
@@ -3136,12 +3172,18 @@ function attachRegistrationListeners(registration) {
 }
 
 function initPwa() {
-  state.isInstalled =
-    window.matchMedia('(display-mode: standalone)').matches ||
-    /** @type {any} */ (window.navigator).standalone === true;
+  state.isInstalled = isStandaloneDisplayMode(window);
+  state.installPlatform = detectInstallPlatform(window.navigator);
+  state.isIOS = state.installPlatform === 'ios';
 
-  const ua = window.navigator.userAgent.toLowerCase();
-  state.isIOS = /iphone|ipad|ipod/.test(ua);
+  const standaloneMediaQuery =
+    typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: standalone)') : null;
+  if (standaloneMediaQuery && typeof standaloneMediaQuery.addEventListener === 'function') {
+    standaloneMediaQuery.addEventListener('change', () => {
+      state.isInstalled = isStandaloneDisplayMode(window);
+      updatePwaInstallUI();
+    });
+  }
 
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
@@ -3152,6 +3194,10 @@ function initPwa() {
   window.addEventListener('appinstalled', () => {
     state.isInstalled = true;
     state.deferredInstallPrompt = null;
+    const guideModal = $('ios-modal');
+    if (guideModal && !guideModal.hidden) {
+      closeInstallGuideModal();
+    }
     updatePwaInstallUI();
   });
 
