@@ -415,6 +415,7 @@ function normalizeReminderDays(value) {
 
 export const COLNECT_SUPPORTED_LANGS = ['hu', 'en', 'de', 'fr'];
 export const COLNECT_PAGE_SIZES = [10, 20, 30, 50];
+export const COLNECT_TIMEOUT_OPTIONS = [5000, 10000, 15000];
 
 function normalizeColnectLang(value) {
   const clean = String(value || '').trim().toLowerCase();
@@ -434,6 +435,11 @@ function normalizeColnectPageSize(value) {
   return COLNECT_PAGE_SIZES.includes(num) ? num : 20;
 }
 
+function normalizeColnectTimeoutMs(value) {
+  const num = Number(value);
+  return COLNECT_TIMEOUT_OPTIONS.includes(num) ? num : 10000;
+}
+
 function createDefaultSettings() {
   return {
     types: [...DEFAULT_TYPES],
@@ -444,7 +450,9 @@ function createDefaultSettings() {
     colnectAutoFillMode: 'empty-only',
     colnectDefaultCountry: '',
     colnectPageSize: 20,
-    colnectIncludeNotes: true
+    colnectIncludeNotes: true,
+    colnectTimeoutMs: 10000,
+    colnectLoadThumbs: true
   };
 }
 
@@ -458,7 +466,9 @@ function cloneSettings(settings) {
     colnectAutoFillMode: normalizeColnectAutoFillMode(settings.colnectAutoFillMode),
     colnectDefaultCountry: normalizeColnectDefaultCountry(settings.colnectDefaultCountry),
     colnectPageSize: normalizeColnectPageSize(settings.colnectPageSize),
-    colnectIncludeNotes: typeof settings.colnectIncludeNotes === 'boolean' ? settings.colnectIncludeNotes : true
+    colnectIncludeNotes: typeof settings.colnectIncludeNotes === 'boolean' ? settings.colnectIncludeNotes : true,
+    colnectTimeoutMs: normalizeColnectTimeoutMs(settings.colnectTimeoutMs),
+    colnectLoadThumbs: typeof settings.colnectLoadThumbs === 'boolean' ? settings.colnectLoadThumbs : true
   };
 }
 
@@ -473,7 +483,9 @@ function normalizeSettings(parsed) {
     colnectAutoFillMode: normalizeColnectAutoFillMode(parsed.colnectAutoFillMode),
     colnectDefaultCountry: normalizeColnectDefaultCountry(parsed.colnectDefaultCountry),
     colnectPageSize: normalizeColnectPageSize(parsed.colnectPageSize),
-    colnectIncludeNotes: typeof parsed.colnectIncludeNotes === 'boolean' ? parsed.colnectIncludeNotes : true
+    colnectIncludeNotes: typeof parsed.colnectIncludeNotes === 'boolean' ? parsed.colnectIncludeNotes : true,
+    colnectTimeoutMs: normalizeColnectTimeoutMs(parsed.colnectTimeoutMs),
+    colnectLoadThumbs: typeof parsed.colnectLoadThumbs === 'boolean' ? parsed.colnectLoadThumbs : true
   };
 }
 

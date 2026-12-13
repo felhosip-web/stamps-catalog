@@ -584,6 +584,10 @@
                 <input type="checkbox" id="setting-colnect-include-notes" />
                 <span>Ország, névérték és leírás átvétele a Megjegyzés mezőbe</span>
               </label>
+              <label class="toggle-row">
+                <input type="checkbox" id="setting-colnect-load-thumbs" />
+                <span>Előnézeti képek betöltése a találati listában</span>
+              </label>
               <div class="colnect-setting-grid">
                 <div class="form-field">
                   <label for="setting-colnect-lang" class="field-label">Katalógus nyelve</label>
@@ -621,10 +625,53 @@
                     <option value="50">50 találat</option>
                   </select>
                 </div>
+                <div class="form-field colnect-field-wide">
+                  <label for="setting-colnect-timeout" class="field-label">Szerver lekérdezési időtúllépés</label>
+                  <select id="setting-colnect-timeout" class="select">
+                    <option value="5000">5 másodperc (gyors)</option>
+                    <option value="10000">10 másodperc (alapértelmezett)</option>
+                    <option value="15000">15 másodperc (lassú hálózat)</option>
+                  </select>
+                </div>
               </div>
               <p id="colnect-server-status" class="colnect-status-banner" aria-live="polite">
                 Szerver állapotának ellenőrzése…
               </p>
+              <div id="colnect-server-diag" class="colnect-server-diag" aria-live="polite" hidden></div>
+              <details class="colnect-env-details">
+                <summary class="colnect-env-summary">Szerveroldali konfiguráció (.env / Secrets)</summary>
+                <div class="colnect-env-body">
+                  <p class="helper-text">
+                    Biztonsági okokból a privát API-kulcs böngészőből nem adható meg. Állítsd be a szerver környezeti változói (<code class="inline-code">.env</code> vagy tárhely Secrets) között:
+                  </p>
+                  <dl class="colnect-env-list">
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_API_KEY</code></dt>
+                      <dd>Colnect API kulcs (kötelező a kereséshez és részletekhez)</dd>
+                    </div>
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_AUTH_MODE</code></dt>
+                      <dd>Hitelesítési adapter mód: <code class="inline-code">path</code>, <code class="inline-code">query</code> vagy <code class="inline-code">bearer</code></dd>
+                    </div>
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_USER_AGENT</code></dt>
+                      <dd>Egyedi User-Agent fejléc a Colnect API kérésekhez</dd>
+                    </div>
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_TIMEOUT_MS</code></dt>
+                      <dd>Alapértelmezett szerver időtúllépés ms-ban (<code class="inline-code">2000–20000</code>)</dd>
+                    </div>
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_IMAGE_CACHE_SECONDS</code></dt>
+                      <dd>Képproxy gyorsítótárazás másodpercben (<code class="inline-code">0–86400</code>, alap: <code class="inline-code">3600</code>)</dd>
+                    </div>
+                    <div class="colnect-env-row">
+                      <dt><code class="inline-code">COLNECT_MIN_REQUEST_INTERVAL_MS</code></dt>
+                      <dd>Kérések közötti minimális várakozás ms-ban (<code class="inline-code">0–5000</code>)</dd>
+                    </div>
+                  </dl>
+                </div>
+              </details>
             </article>
 
             <article class="settings-card">

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  clampColnectTimeoutMs,
   DEFAULT_COLNECT_USER_AGENT,
   getColnectConfigFromEnv,
   getColnectStampDetails,
@@ -43,6 +44,19 @@ export async function createApp(options: CreateAppOptions = {}) {
   const isProd = options.production ?? process.env.NODE_ENV === 'production';
   const distDir = options.distDir || path.resolve(rootDir, 'dist');
 
+  let lastUpstreamCallAt = 0;
+
+  function checkRateLimit(minIntervalMs: number): number {
+    if (minIntervalMs <= 0) return 0;
+    const now = Date.now();
+    const elapsed = now - lastUpstreamCallAt;
+    if (elapsed < minIntervalMs) {
+      return minIntervalMs - elapsed;
+    }
+    lastUpstreamCallAt = now;
+    return 0;
+  }
+
   app.disable('x-powered-by');
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -58,15 +72,26 @@ export async function createApp(options: CreateAppOptions = {}) {
     const config = getColnectConfigFromEnv(envSource);
     const shouldProbe = getQueryString(req.query.probe) === '1';
     const lang = normalizeColnectLang(getQueryString(req.query.lang) || 'hu');
+    const requestedTimeoutMs = getQueryString(req.query.timeoutMs);
+    const effectiveTimeoutMs = requestedTimeoutMs
+      ? clampColnectTimeoutMs(requestedTimeoutMs, config.timeoutMs)
+      : config.timeoutMs;
+
+    const baseStatus = {
+      provider: 'colnect',
+      configured: config.configured,
+      authMode: config.authMode,
+      userAgentValid: config.userAgentValid,
+      timeoutMs: config.timeoutMs,
+      imageCacheSeconds: config.imageCacheSeconds,
+      minRequestIntervalMs: config.minRequestIntervalMs,
+      lang
+    };
 
     if (!config.configured) {
       res.json({
-        provider: 'colnect',
-        configured: false,
+        ...baseStatus,
         reachable: false,
-        authMode: config.authMode,
-        userAgentValid: config.userAgentValid,
-        lang,
         message: 'A szerveren nincs beállítva a COLNECT_API_KEY környezeti változó.'
       });
       return;
@@ -74,13 +99,21 @@ export async function createApp(options: CreateAppOptions = {}) {
 
     if (!shouldProbe) {
       res.json({
-        provider: 'colnect',
-        configured: true,
+        ...baseStatus,
         reachable: null,
-        authMode: config.authMode,
-        userAgentValid: config.userAgentValid,
-        lang,
         message: 'A Colnect API kulcs be van állítva a szerveren.'
+      });
+      return;
+    }
+
+    const waitMs = checkRateLimit(config.minRequestIntervalMs);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(waitMs / 1000))));
+      res.status(429).json({
+        ...baseStatus,
+        reachable: false,
+        code: 'COLNECT_RATE_LIMITED',
+        message: `Túl gyakori API kérés. Próbáld újra ${Math.ceil(waitMs / 1000)} másodperc múlva.`
       });
       return;
     }
@@ -90,27 +123,19 @@ export async function createApp(options: CreateAppOptions = {}) {
         lang,
         env: envSource,
         fetchFn: fetchImpl,
-        timeoutMs: 8000
+        timeoutMs: effectiveTimeoutMs
       });
       res.json({
-        provider: 'colnect',
-        configured: true,
+        ...baseStatus,
         reachable: probe.reachable,
         countryCount: probe.countryCount,
-        authMode: config.authMode,
-        userAgentValid: config.userAgentValid,
-        lang,
         message: 'Sikeres kapcsolat a Colnect API szerverrel.'
       });
     } catch (err) {
       const msg = sanitizeColnectErrorMessage(err, config.apiKey);
       res.status(502).json({
-        provider: 'colnect',
-        configured: true,
+        ...baseStatus,
         reachable: false,
-        authMode: config.authMode,
-        userAgentValid: config.userAgentValid,
-        lang,
         message: msg
       });
     }
@@ -139,11 +164,25 @@ export async function createApp(options: CreateAppOptions = {}) {
     const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.min(100, parsedPage) : 1;
     const parsedLimit = Number.parseInt(getQueryString(req.query.limit) || '20', 10);
     const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(50, parsedLimit) : 20;
+    const requestedTimeoutMs = getQueryString(req.query.timeoutMs);
+    const effectiveTimeoutMs = requestedTimeoutMs
+      ? clampColnectTimeoutMs(requestedTimeoutMs, config.timeoutMs)
+      : config.timeoutMs;
 
     if (!query && !country && !year && !wns && !catalog && !colnectId) {
       res.status(400).json({
         error: 'Adj meg keresőszót, országot, évet, katalógusszámot, WNS számot vagy Colnect azonosítót.',
         code: 'COLNECT_EMPTY_QUERY'
+      });
+      return;
+    }
+
+    const waitMs = checkRateLimit(config.minRequestIntervalMs);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(waitMs / 1000))));
+      res.status(429).json({
+        error: `Túl gyakori API kérés. Várj ${Math.ceil(waitMs / 1000)} másodpercet a következő keresés előtt.`,
+        code: 'COLNECT_RATE_LIMITED'
       });
       return;
     }
@@ -161,7 +200,7 @@ export async function createApp(options: CreateAppOptions = {}) {
         lang,
         env: envSource,
         fetchFn: fetchImpl,
-        timeoutMs: 10000
+        timeoutMs: effectiveTimeoutMs
       });
       res.json({
         provider: 'colnect',
@@ -187,6 +226,10 @@ export async function createApp(options: CreateAppOptions = {}) {
     const config = getColnectConfigFromEnv(envSource);
     const lang = normalizeColnectLang(getQueryString(req.query.lang) || 'hu');
     const idParam = String(req.params.id || '').trim();
+    const requestedTimeoutMs = getQueryString(req.query.timeoutMs);
+    const effectiveTimeoutMs = requestedTimeoutMs
+      ? clampColnectTimeoutMs(requestedTimeoutMs, config.timeoutMs)
+      : config.timeoutMs;
 
     if (!/^\d{1,12}$/.test(idParam)) {
       res.status(400).json({
@@ -204,13 +247,23 @@ export async function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    const waitMs = checkRateLimit(config.minRequestIntervalMs);
+    if (waitMs > 0) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(waitMs / 1000))));
+      res.status(429).json({
+        error: `Túl gyakori API kérés. Várj ${Math.ceil(waitMs / 1000)} másodpercet.`,
+        code: 'COLNECT_RATE_LIMITED'
+      });
+      return;
+    }
+
     try {
       const item = await getColnectStampDetails({
         colnectId: idParam,
         lang,
         env: envSource,
         fetchFn: fetchImpl,
-        timeoutMs: 10000
+        timeoutMs: effectiveTimeoutMs
       });
       if (!item) {
         res.status(404).json({
@@ -238,11 +291,11 @@ export async function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    const config = getColnectConfigFromEnv(envSource);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), Math.min(config.timeoutMs, 10000));
 
     try {
-      const config = getColnectConfigFromEnv(envSource);
       const upstream = await fetchImpl(targetUrl, {
         method: 'GET',
         redirect: 'error',
@@ -280,7 +333,10 @@ export async function createApp(options: CreateAppOptions = {}) {
       }
 
       res.setHeader('Content-Type', contentTypeHeader);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader(
+        'Cache-Control',
+        config.imageCacheSeconds > 0 ? `public, max-age=${config.imageCacheSeconds}` : 'no-store'
+      );
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(Buffer.from(arrayBuffer));
     } catch {

@@ -3048,6 +3048,14 @@ function renderSettingsView() {
   if (colnectPageSizeSelect) {
     colnectPageSizeSelect.value = String(state.settings.colnectPageSize || 20);
   }
+  const colnectTimeoutSelect = /** @type {HTMLSelectElement | null} */ ($('setting-colnect-timeout'));
+  if (colnectTimeoutSelect) {
+    colnectTimeoutSelect.value = String(state.settings.colnectTimeoutMs || 10000);
+  }
+  const colnectLoadThumbsInput = /** @type {HTMLInputElement | null} */ ($('setting-colnect-load-thumbs'));
+  if (colnectLoadThumbsInput) {
+    colnectLoadThumbsInput.checked = state.settings.colnectLoadThumbs !== false;
+  }
   refreshColnectServerStatus({ probe: false });
 
   updatePwaInstallUI();
@@ -3063,12 +3071,75 @@ function setColnectStatusBanner(el, tone, text) {
   el.hidden = !text;
 }
 
+function renderColnectServerDiag(data) {
+  const diagEl = $('colnect-server-diag');
+  if (!diagEl) return;
+
+  if (!data || typeof data !== 'object') {
+    diagEl.innerHTML = '';
+    diagEl.hidden = true;
+    return;
+  }
+
+  const configured = Boolean(data.configured);
+  const authMode = String(data.authMode || 'path');
+  const userAgentValid = Boolean(data.userAgentValid);
+  const timeoutSec = Math.round((Number(data.timeoutMs) || 10000) / 1000);
+  const cacheSec = Number.isFinite(Number(data.imageCacheSeconds)) ? Number(data.imageCacheSeconds) : 3600;
+  const minInterval = Number.isFinite(Number(data.minRequestIntervalMs)) ? Number(data.minRequestIntervalMs) : 0;
+
+  const items = [
+    {
+      label: 'API kulcs (COLNECT_API_KEY)',
+      value: configured ? 'Beállítva' : 'Hiányzik',
+      tone: configured ? 'is-ok' : 'is-warn'
+    },
+    {
+      label: 'Adapter mód',
+      value: authMode,
+      tone: ''
+    },
+    {
+      label: 'User-Agent',
+      value: userAgentValid ? 'Érvényes' : 'Hiányos',
+      tone: userAgentValid ? 'is-ok' : 'is-warn'
+    },
+    {
+      label: 'Szerver időtúllépés',
+      value: `${timeoutSec} mp`,
+      tone: ''
+    },
+    {
+      label: 'Kép gyorsítótár',
+      value: cacheSec > 0 ? `${formatNumber(cacheSec)} mp` : 'Kikapcsolva',
+      tone: ''
+    },
+    {
+      label: 'Kéréskorlát',
+      value: minInterval > 0 ? `${formatNumber(minInterval)} ms` : 'Nincs',
+      tone: ''
+    }
+  ];
+
+  diagEl.innerHTML = `<div class="colnect-diag-grid">${items
+    .map(
+      (item) => `
+      <div class="colnect-diag-item">
+        <span class="colnect-diag-label">${escapeHtml(item.label)}</span>
+        <span class="colnect-diag-val ${item.tone}">${escapeHtml(item.value)}</span>
+      </div>`
+    )
+    .join('')}</div>`;
+  diagEl.hidden = false;
+}
+
 async function refreshColnectServerStatus({ probe = false } = {}) {
   const statusEl = $('colnect-server-status');
   const testBtn = /** @type {HTMLButtonElement | null} */ ($('colnect-test-btn'));
   if (!statusEl) return;
 
   if (!navigator.onLine) {
+    renderColnectServerDiag(null);
     setColnectStatusBanner(
       statusEl,
       'warn',
@@ -3084,11 +3155,16 @@ async function refreshColnectServerStatus({ probe = false } = {}) {
 
   try {
     const lang = normalizeColnectLang(state.settings.colnectLang);
-    const resp = await fetch(`/api/colnect/status?lang=${encodeURIComponent(lang)}${probe ? '&probe=1' : ''}`, {
-      headers: { Accept: 'application/json' }
-    });
+    const timeoutMs = Number(state.settings.colnectTimeoutMs) || 10000;
+    const resp = await fetch(
+      `/api/colnect/status?lang=${encodeURIComponent(lang)}&timeoutMs=${encodeURIComponent(String(timeoutMs))}${probe ? '&probe=1' : ''}`,
+      {
+        headers: { Accept: 'application/json' }
+      }
+    );
     const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
+      renderColnectServerDiag(null);
       setColnectStatusBanner(
         statusEl,
         'warn',
@@ -3098,6 +3174,7 @@ async function refreshColnectServerStatus({ probe = false } = {}) {
     }
 
     const data = await resp.json();
+    renderColnectServerDiag(data);
     const authModeSuffix = data.authMode ? ` · adapter: ${data.authMode}` : '';
     if (!data.configured) {
       setColnectStatusBanner(
@@ -3127,6 +3204,7 @@ async function refreshColnectServerStatus({ probe = false } = {}) {
       `${data.message || 'A Colnect API kulcs be van állítva a szerveren.'}${authModeSuffix}`
     );
   } catch {
+    renderColnectServerDiag(null);
     setColnectStatusBanner(
       statusEl,
       'warn',
@@ -3205,9 +3283,11 @@ function renderColnectSearchResults(items) {
     return;
   }
 
+  const loadThumbs = state.settings.colnectLoadThumbs !== false;
+
   listEl.innerHTML = items
     .map((item, idx) => {
-      const proxyThumb = buildColnectImageProxyUrl(item.rawImageUrl);
+      const proxyThumb = loadThumbs ? buildColnectImageProxyUrl(item.rawImageUrl) : '';
       const metaParts = [];
       if (item.year) metaParts.push(item.year);
       if (item.country) metaParts.push(item.country);
@@ -3222,7 +3302,7 @@ function renderColnectSearchResults(items) {
             ${
               proxyThumb
                 ? `<img src="${escapeHtml(proxyThumb)}" class="colnect-result-thumb" alt="${escapeHtml(item.title)}" loading="lazy" />`
-                : '<span class="colnect-result-thumb-empty">Nincs kép</span>'
+                : `<span class="colnect-result-thumb-empty">${loadThumbs ? 'Nincs kép' : 'Előnézet kikapcsolva'}</span>`
             }
           </div>
           <div class="colnect-result-body">
@@ -3279,11 +3359,13 @@ async function fetchColnectSearchPage({ append = false } = {}) {
 
   const targetPage = append ? state.colnectPage + 1 : 1;
   const pageLimit = Number(state.settings.colnectPageSize) || 20;
+  const timeoutMs = Number(state.settings.colnectTimeoutMs) || 10000;
 
   const params = new URLSearchParams();
   params.set('lang', normalizeColnectLang(state.settings.colnectLang));
   params.set('page', String(targetPage));
   params.set('limit', String(pageLimit));
+  params.set('timeoutMs', String(timeoutMs));
   if (queryVal) params.set('q', queryVal);
   if (countryVal) params.set('country', countryVal);
   if (yearVal) params.set('year', yearVal);
@@ -4226,6 +4308,20 @@ function bindEvents() {
     const pageSize = Number(/** @type {HTMLSelectElement} */ (e.target).value);
     state.settings = saveSettings({ ...state.settings, colnectPageSize: pageSize });
     showToast(`Colnect találatok száma oldalanként: ${state.settings.colnectPageSize}`);
+  });
+  $('setting-colnect-timeout')?.addEventListener('change', (e) => {
+    const timeoutMs = Number(/** @type {HTMLSelectElement} */ (e.target).value);
+    state.settings = saveSettings({ ...state.settings, colnectTimeoutMs: timeoutMs });
+    showToast(`Colnect szerver időtúllépés: ${Math.round(state.settings.colnectTimeoutMs / 1000)} másodperc`);
+  });
+  $('setting-colnect-load-thumbs')?.addEventListener('change', (e) => {
+    const loadThumbs = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    state.settings = saveSettings({ ...state.settings, colnectLoadThumbs: loadThumbs });
+    showToast(
+      loadThumbs
+        ? 'Colnect előnézeti képek betöltése bekapcsolva.'
+        : 'Colnect előnézeti képek betöltése kikapcsolva.'
+    );
   });
   $('colnect-test-btn')?.addEventListener('click', () => refreshColnectServerStatus({ probe: true }));
 

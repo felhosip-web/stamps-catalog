@@ -42,6 +42,18 @@ export function normalizeColnectAuthMode(mode) {
 }
 
 /**
+ * Clamps a requested upstream Colnect timeout safely between 2000 and 20000 ms.
+ * @param {unknown} value
+ * @param {number} [fallback]
+ * @returns {number}
+ */
+export function clampColnectTimeoutMs(value, fallback = 10000) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(2000, Math.min(20000, Math.floor(num)));
+}
+
+/**
  * Validates whether an image URL strictly targets an allowed HTTPS Colnect host (SSRF protection).
  * @param {unknown} rawUrl
  * @returns {boolean}
@@ -459,6 +471,15 @@ export function getColnectConfigFromEnv(env = {}) {
   const userAgent = String(env.COLNECT_USER_AGENT || DEFAULT_COLNECT_USER_AGENT).trim();
   const rawBaseUrl = String(env.COLNECT_API_BASE_URL || COLNECT_API_ORIGIN).trim();
   const authMode = normalizeColnectAuthMode(env.COLNECT_AUTH_MODE);
+  const timeoutMs = clampColnectTimeoutMs(env.COLNECT_TIMEOUT_MS, 10000);
+
+  const rawCache = Number(env.COLNECT_IMAGE_CACHE_SECONDS);
+  const imageCacheSeconds =
+    Number.isFinite(rawCache) && rawCache >= 0 ? Math.min(86400, Math.floor(rawCache)) : 3600;
+
+  const rawInterval = Number(env.COLNECT_MIN_REQUEST_INTERVAL_MS);
+  const minRequestIntervalMs =
+    Number.isFinite(rawInterval) && rawInterval >= 0 ? Math.min(5000, Math.floor(rawInterval)) : 0;
 
   let baseUrl = COLNECT_API_ORIGIN;
   if (rawBaseUrl) {
@@ -478,7 +499,10 @@ export function getColnectConfigFromEnv(env = {}) {
     userAgent,
     userAgentValid: userAgent.length >= 16,
     baseUrl,
-    authMode
+    authMode,
+    timeoutMs,
+    imageCacheSeconds,
+    minRequestIntervalMs
   };
 }
 
@@ -562,7 +586,7 @@ export async function fetchColnectApiJson({
   lang = 'hu',
   env = {},
   fetchFn = globalThis.fetch,
-  timeoutMs = 10000
+  timeoutMs
 }) {
   const config = getColnectConfigFromEnv(env);
   if (!config.configured) {
@@ -574,6 +598,8 @@ export async function fetchColnectApiJson({
   if (typeof fetchFn !== 'function') {
     throw new Error('A szerver fetch kliense nem érhető el.');
   }
+
+  const effectiveTimeoutMs = clampColnectTimeoutMs(timeoutMs, config.timeoutMs);
 
   const url = buildColnectApiUrl({
     baseUrl: config.baseUrl,
@@ -594,7 +620,7 @@ export async function fetchColnectApiJson({
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   try {
     const response = await fetchFn(url, {
@@ -642,7 +668,7 @@ export async function probeColnectConnection({
   lang = 'hu',
   env = {},
   fetchFn = globalThis.fetch,
-  timeoutMs = 8000
+  timeoutMs
 } = {}) {
   const payload = await fetchColnectApiJson({
     endpointSegments: ['countries', 'cat', 'stamps'],
@@ -684,7 +710,7 @@ export async function searchColnectStamps({
   lang = 'hu',
   env = {},
   fetchFn = globalThis.fetch,
-  timeoutMs = 10000
+  timeoutMs
 }) {
   const targetLang = normalizeColnectLang(lang);
   const cleanColnectId = normalizeColnectNumberInput(colnectId);
@@ -785,7 +811,7 @@ export async function getColnectStampDetails({
   lang = 'hu',
   env = {},
   fetchFn = globalThis.fetch,
-  timeoutMs = 10000
+  timeoutMs
 }) {
   const cleanId = normalizeColnectNumberInput(colnectId);
   if (!/^\d{1,12}$/.test(cleanId)) {

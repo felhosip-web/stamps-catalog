@@ -601,9 +601,20 @@ test('WNS-COLNECT-02: colnect-client normalization (object + tabular), SSRF chec
   assert.equal(overwritePatch.patch.megnevezes, 'Szent István');
   assert.equal(overwritePatch.patch.ev, '1938');
 
-  // Env config defaults, auth modes, and URL builder
+  // Env config defaults, auth modes, fine-tuning bounds, and URL builder
   assert.equal(getColnectConfigFromEnv({}).configured, false);
   assert.equal(getColnectConfigFromEnv({ COLNECT_API_KEY: 'abc123' }).configured, true);
+  const tunedCfg = getColnectConfigFromEnv({
+    COLNECT_API_KEY: 'abc123',
+    COLNECT_TIMEOUT_MS: '999999',
+    COLNECT_IMAGE_CACHE_SECONDS: '120',
+    COLNECT_MIN_REQUEST_INTERVAL_MS: '750'
+  });
+  assert.equal(tunedCfg.timeoutMs, 20000);
+  assert.equal(tunedCfg.imageCacheSeconds, 120);
+  assert.equal(tunedCfg.minRequestIntervalMs, 750);
+  assert.equal(getColnectConfigFromEnv({ COLNECT_TIMEOUT_MS: '500' }).timeoutMs, 2000);
+  assert.equal(getColnectConfigFromEnv({ COLNECT_IMAGE_CACHE_SECONDS: '0' }).imageCacheSeconds, 0);
   assert.equal(normalizeColnectAuthMode('QUERY'), 'query');
   assert.equal(normalizeColnectAuthMode('bearer'), 'bearer');
   assert.equal(normalizeColnectAuthMode('invalid'), 'path');
@@ -634,7 +645,7 @@ test('WNS-COLNECT-03: IndexedDB settings, search filter, duplicate scan, and CSV
   idbHarness.resetAll();
   storageMap.clear();
 
-  // Settings persistence for Colnect ecosystem options
+  // Settings persistence for Colnect ecosystem & server fine-tuning options
   const savedSettings = dbMod.saveSettings({
     ...dbMod.getSettings(),
     colnectEnabled: false,
@@ -642,7 +653,9 @@ test('WNS-COLNECT-03: IndexedDB settings, search filter, duplicate scan, and CSV
     colnectAutoFillMode: 'overwrite',
     colnectDefaultCountry: '  Magyarország  ',
     colnectPageSize: 30,
-    colnectIncludeNotes: false
+    colnectIncludeNotes: false,
+    colnectTimeoutMs: 15000,
+    colnectLoadThumbs: false
   });
   assert.equal(savedSettings.colnectEnabled, false);
   assert.equal(savedSettings.colnectLang, 'de');
@@ -650,6 +663,8 @@ test('WNS-COLNECT-03: IndexedDB settings, search filter, duplicate scan, and CSV
   assert.equal(savedSettings.colnectDefaultCountry, 'Magyarország');
   assert.equal(savedSettings.colnectPageSize, 30);
   assert.equal(savedSettings.colnectIncludeNotes, false);
+  assert.equal(savedSettings.colnectTimeoutMs, 15000);
+  assert.equal(savedSettings.colnectLoadThumbs, false);
   assert.deepEqual(
     {
       colnectEnabled: dbMod.getSettings().colnectEnabled,
@@ -657,7 +672,9 @@ test('WNS-COLNECT-03: IndexedDB settings, search filter, duplicate scan, and CSV
       colnectAutoFillMode: dbMod.getSettings().colnectAutoFillMode,
       colnectDefaultCountry: dbMod.getSettings().colnectDefaultCountry,
       colnectPageSize: dbMod.getSettings().colnectPageSize,
-      colnectIncludeNotes: dbMod.getSettings().colnectIncludeNotes
+      colnectIncludeNotes: dbMod.getSettings().colnectIncludeNotes,
+      colnectTimeoutMs: dbMod.getSettings().colnectTimeoutMs,
+      colnectLoadThumbs: dbMod.getSettings().colnectLoadThumbs
     },
     {
       colnectEnabled: false,
@@ -665,7 +682,9 @@ test('WNS-COLNECT-03: IndexedDB settings, search filter, duplicate scan, and CSV
       colnectAutoFillMode: 'overwrite',
       colnectDefaultCountry: 'Magyarország',
       colnectPageSize: 30,
-      colnectIncludeNotes: false
+      colnectIncludeNotes: false,
+      colnectTimeoutMs: 15000,
+      colnectLoadThumbs: false
     }
   );
 
@@ -868,6 +887,46 @@ test('WNS-COLNECT-04: Express API routes handle unconfigured keys, mocked search
   } finally {
     confServer.close();
   }
+
+  // 3. Server fine-tuning: custom timeoutMs, custom Cache-Control, and rate limiting (429 + Retry-After)
+  const tunedApp = await createApp({
+    production: true,
+    distDir: path.join(rootDir, 'dist'),
+    env: {
+      COLNECT_API_KEY: 'tuned-secret-key',
+      COLNECT_TIMEOUT_MS: '15000',
+      COLNECT_IMAGE_CACHE_SECONDS: '120',
+      COLNECT_MIN_REQUEST_INTERVAL_MS: '2000'
+    },
+    fetchFn: createMockColnectFetch()
+  });
+  const tunedServer = http.createServer(tunedApp);
+  await new Promise((resolve) => tunedServer.listen(0, '127.0.0.1', resolve));
+  const tunedPort = /** @type {import('node:net').AddressInfo} */ (tunedServer.address()).port;
+
+  try {
+    const statusJson = await (await fetch(`http://127.0.0.1:${tunedPort}/api/colnect/status`)).json();
+    assert.equal(statusJson.timeoutMs, 15000);
+    assert.equal(statusJson.imageCacheSeconds, 120);
+    assert.equal(statusJson.minRequestIntervalMs, 2000);
+
+    const imgResp = await fetch(
+      `http://127.0.0.1:${tunedPort}/api/colnect/image?url=${encodeURIComponent('https://i.colnect.net/t/765/432/kossuth.jpg')}`
+    );
+    assert.equal(imgResp.status, 200);
+    assert.equal(imgResp.headers.get('cache-control'), 'public, max-age=120');
+
+    const firstSearch = await fetch(`http://127.0.0.1:${tunedPort}/api/colnect/search?q=Kossuth&timeoutMs=5000`);
+    assert.equal(firstSearch.status, 200);
+
+    const rateLimitedSearch = await fetch(`http://127.0.0.1:${tunedPort}/api/colnect/search?q=Kossuth`);
+    assert.equal(rateLimitedSearch.status, 429);
+    assert.ok(Number(rateLimitedSearch.headers.get('retry-after')) >= 1);
+    const rateJson = await rateLimitedSearch.json();
+    assert.equal(rateJson.code, 'COLNECT_RATE_LIMITED');
+  } finally {
+    tunedServer.close();
+  }
 });
 
 test('WNS-COLNECT-05: Node.js native TypeScript execution (npm start compatibility) loads server.ts cleanly', () => {
@@ -943,41 +1002,55 @@ test('WNS-COLNECT-06: Playwright E2E full workflow (Settings, Colnect identify m
         hasSecretInput,
         hasEnabledToggle: Boolean(document.getElementById('setting-colnect-enabled')),
         hasIncludeNotesToggle: Boolean(document.getElementById('setting-colnect-include-notes')),
+        hasLoadThumbsToggle: Boolean(document.getElementById('setting-colnect-load-thumbs')),
         hasLangSelect: Boolean(document.getElementById('setting-colnect-lang')),
         hasAutofillSelect: Boolean(document.getElementById('setting-colnect-autofill')),
         hasCountryInput: Boolean(document.getElementById('setting-colnect-country')),
         hasPageSizeSelect: Boolean(document.getElementById('setting-colnect-page-size')),
+        hasTimeoutSelect: Boolean(document.getElementById('setting-colnect-timeout')),
+        hasEnvDetails: Boolean(document.querySelector('.colnect-env-details')),
+        diagText: document.getElementById('colnect-server-diag')?.textContent || '',
         statusText: document.getElementById('colnect-server-status')?.textContent || ''
       };
     });
     assert.equal(settingsAudit.hasSecretInput, false);
     assert.equal(settingsAudit.hasEnabledToggle, true);
     assert.equal(settingsAudit.hasIncludeNotesToggle, true);
+    assert.equal(settingsAudit.hasLoadThumbsToggle, true);
     assert.equal(settingsAudit.hasLangSelect, true);
     assert.equal(settingsAudit.hasAutofillSelect, true);
     assert.equal(settingsAudit.hasCountryInput, true);
     assert.equal(settingsAudit.hasPageSizeSelect, true);
+    assert.equal(settingsAudit.hasTimeoutSelect, true);
+    assert.equal(settingsAudit.hasEnvDetails, true);
 
     await page.click('#colnect-test-btn');
     await page.waitForFunction(() => {
       const txt = document.getElementById('colnect-server-status')?.textContent || '';
       return /Sikeres kapcsolat/.test(txt);
     });
+    const diagTextAfterProbe = await page.locator('#colnect-server-diag').innerText();
+    assert.match(diagTextAfterProbe, /Beállítva/);
+    assert.match(diagTextAfterProbe, /10 mp/);
 
     await page.selectOption('#setting-colnect-lang', 'en');
     await page.selectOption('#setting-colnect-autofill', 'overwrite');
     await page.fill('#setting-colnect-country', 'Magyarország');
     await page.dispatchEvent('#setting-colnect-country', 'change');
     await page.selectOption('#setting-colnect-page-size', '10');
+    await page.selectOption('#setting-colnect-timeout', '15000');
     await page.uncheck('#setting-colnect-include-notes');
+    await page.uncheck('#setting-colnect-load-thumbs');
     const persisted = await page.evaluate(() => JSON.parse(localStorage.getItem('belyegtar_settings_v1') || '{}'));
     assert.equal(persisted.colnectLang, 'en');
     assert.equal(persisted.colnectAutoFillMode, 'overwrite');
     assert.equal(persisted.colnectDefaultCountry, 'Magyarország');
     assert.equal(persisted.colnectPageSize, 10);
+    assert.equal(persisted.colnectTimeoutMs, 15000);
     assert.equal(persisted.colnectIncludeNotes, false);
+    assert.equal(persisted.colnectLoadThumbs, false);
 
-    // Reset back to hu / empty-only / includeNotes=true before search
+    // Reset back to hu / empty-only / includeNotes=true before search (keep loadThumbs=false briefly to verify placeholder)
     await page.selectOption('#setting-colnect-lang', 'hu');
     await page.selectOption('#setting-colnect-autofill', 'empty-only');
     await page.check('#setting-colnect-include-notes');
@@ -995,6 +1068,25 @@ test('WNS-COLNECT-06: Playwright E2E full workflow (Settings, Colnect identify m
     // Prefilled query from #field-megnevezes and country from Settings
     assert.equal(await page.inputValue('#colnect-query-input'), 'Kossuth');
     assert.equal(await page.inputValue('#colnect-country-input'), 'Magyarország');
+
+    // Verify loadThumbs=false disables <img> loading & renders "Előnézet kikapcsolva"
+    await page.fill('#colnect-country-input', '');
+    await page.click('#colnect-search-submit-btn');
+    await page.waitForSelector('.colnect-result-card');
+    assert.equal(await page.locator('.colnect-result-thumb').count(), 0);
+    assert.match(await page.locator('.colnect-result-thumb-empty').first().innerText(), /Előnézet kikapcsolva/);
+
+    // Re-enable loadThumbs in Settings & restore country filter before pagination + thumb image load check
+    await page.click('#colnect-close-btn');
+    await page.waitForSelector('#colnect-identify-modal', { state: 'hidden' });
+    await page.click('.nav-btn[data-nav="settings"]');
+    await page.waitForSelector('#view-settings:not([hidden])');
+    await page.check('#setting-colnect-load-thumbs');
+    await page.click('#top-new-btn');
+    await page.waitForSelector('#view-form:not([hidden])');
+    await page.fill('#field-megnevezes', 'Kossuth');
+    await page.click('#form-colnect-identify-btn');
+    await page.waitForSelector('#colnect-identify-modal:not([hidden])');
 
     // Verify pagination with pageSize=10: 12 items -> 10 shown + Load More loads remaining 2
     await page.fill('#colnect-query-input', 'PaginationTest');
@@ -1068,10 +1160,11 @@ test('WNS-COLNECT-06: Playwright E2E full workflow (Settings, Colnect identify m
     await page.click('#detail-close-btn');
     await page.waitForSelector('#detail-modal', { state: 'hidden' });
 
-    // 5. Verify 320px narrow mobile responsiveness across settings & Colnect modal
+    // 5. Verify 320px narrow mobile responsiveness across settings (with <details open>) & Colnect modal
     await page.setViewportSize({ width: 320, height: 640 });
     await page.click('.nav-btn[data-nav="settings"]');
     await page.waitForSelector('#view-settings:not([hidden])');
+    await page.click('.colnect-env-summary');
     const settingsScrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(settingsScrollWidth <= 321, `Settings 320px overflow: ${settingsScrollWidth}`);
 

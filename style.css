@@ -2132,6 +2132,109 @@ body {
   color: var(--danger);
 }
 
+.colnect-server-diag {
+  margin-top: 10px;
+}
+
+.colnect-diag-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.colnect-diag-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.colnect-diag-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.colnect-diag-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.colnect-diag-val.is-ok {
+  color: var(--ok);
+}
+
+.colnect-diag-val.is-warn {
+  color: var(--warn-text);
+}
+
+.colnect-env-details {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+}
+
+.colnect-env-summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  list-style-position: inside;
+  overflow-wrap: anywhere;
+}
+
+.colnect-env-body {
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.colnect-env-body .helper-text {
+  margin-top: 10px;
+  margin-bottom: 10px;
+}
+
+.colnect-env-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.colnect-env-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.colnect-env-row dt {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.colnect-env-row dd {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .detail-ext-links {
   display: flex;
   flex-wrap: wrap;
@@ -2324,7 +2427,8 @@ body {
 
   .import-inputs,
   .colnect-setting-grid,
-  .colnect-search-grid {
+  .colnect-search-grid,
+  .colnect-diag-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -2467,6 +2571,10 @@ body {
 
   .filters-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .colnect-diag-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .stamp-list-host {
