@@ -46,6 +46,7 @@ function resolveBuildAppVersion(): string {
     'index.html',
     'manifest.json',
     'app.js',
+    'colnect-client.js',
     'db.js',
     'dnd.js',
     'export.js',

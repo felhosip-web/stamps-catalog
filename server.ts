@@ -1,0 +1,347 @@
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_COLNECT_USER_AGENT,
+  getColnectConfigFromEnv,
+  getColnectStampDetails,
+  isValidColnectImageUrl,
+  normalizeColnectLang,
+  probeColnectConnection,
+  sanitizeColnectErrorMessage,
+  searchColnectStamps
+} from './colnect-client.js';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
+const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_PROXY_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp'
+]);
+
+export interface CreateAppOptions {
+  env?: Record<string, string | undefined>;
+  fetchFn?: typeof fetch;
+  production?: boolean;
+  distDir?: string;
+}
+
+function getQueryString(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val) && typeof val[0] === 'string') return val[0].trim();
+  return '';
+}
+
+export async function createApp(options: CreateAppOptions = {}) {
+  const app = express();
+  const envSource = options.env || process.env;
+  const fetchImpl = options.fetchFn || globalThis.fetch;
+  const isProd = options.production ?? process.env.NODE_ENV === 'production';
+  const distDir = options.distDir || path.resolve(rootDir, 'dist');
+
+  app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/colnect/status', async (req: Request, res: Response) => {
+    const config = getColnectConfigFromEnv(envSource);
+    const shouldProbe = getQueryString(req.query.probe) === '1';
+    const lang = normalizeColnectLang(getQueryString(req.query.lang) || 'hu');
+
+    if (!config.configured) {
+      res.json({
+        provider: 'colnect',
+        configured: false,
+        reachable: false,
+        authMode: config.authMode,
+        userAgentValid: config.userAgentValid,
+        lang,
+        message: 'A szerveren nincs beállítva a COLNECT_API_KEY környezeti változó.'
+      });
+      return;
+    }
+
+    if (!shouldProbe) {
+      res.json({
+        provider: 'colnect',
+        configured: true,
+        reachable: null,
+        authMode: config.authMode,
+        userAgentValid: config.userAgentValid,
+        lang,
+        message: 'A Colnect API kulcs be van állítva a szerveren.'
+      });
+      return;
+    }
+
+    try {
+      const probe = await probeColnectConnection({
+        lang,
+        env: envSource,
+        fetchFn: fetchImpl,
+        timeoutMs: 8000
+      });
+      res.json({
+        provider: 'colnect',
+        configured: true,
+        reachable: probe.reachable,
+        countryCount: probe.countryCount,
+        authMode: config.authMode,
+        userAgentValid: config.userAgentValid,
+        lang,
+        message: 'Sikeres kapcsolat a Colnect API szerverrel.'
+      });
+    } catch (err) {
+      const msg = sanitizeColnectErrorMessage(err, config.apiKey);
+      res.status(502).json({
+        provider: 'colnect',
+        configured: true,
+        reachable: false,
+        authMode: config.authMode,
+        userAgentValid: config.userAgentValid,
+        lang,
+        message: msg
+      });
+    }
+  });
+
+  app.get('/api/colnect/search', async (req: Request, res: Response) => {
+    const config = getColnectConfigFromEnv(envSource);
+    const lang = normalizeColnectLang(getQueryString(req.query.lang) || 'hu');
+
+    if (!config.configured) {
+      res.status(503).json({
+        error: 'A Colnect API kulcs (COLNECT_API_KEY) nincs beállítva a szerveren.',
+        code: 'COLNECT_NOT_CONFIGURED'
+      });
+      return;
+    }
+
+    const query = getQueryString(req.query.q).slice(0, 200);
+    const country = getQueryString(req.query.country).slice(0, 100);
+    const year = getQueryString(req.query.year).slice(0, 16);
+    const wns = getQueryString(req.query.wns).slice(0, 60);
+    const catalog = getQueryString(req.query.catalog).slice(0, 80);
+    const colnectId = getQueryString(req.query.colnectId).slice(0, 120);
+
+    const parsedPage = Number.parseInt(getQueryString(req.query.page) || '1', 10);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.min(100, parsedPage) : 1;
+    const parsedLimit = Number.parseInt(getQueryString(req.query.limit) || '20', 10);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(50, parsedLimit) : 20;
+
+    if (!query && !country && !year && !wns && !catalog && !colnectId) {
+      res.status(400).json({
+        error: 'Adj meg keresőszót, országot, évet, katalógusszámot, WNS számot vagy Colnect azonosítót.',
+        code: 'COLNECT_EMPTY_QUERY'
+      });
+      return;
+    }
+
+    try {
+      const result = await searchColnectStamps({
+        query,
+        country,
+        year,
+        wns,
+        catalog,
+        colnectId,
+        page,
+        limit,
+        lang,
+        env: envSource,
+        fetchFn: fetchImpl,
+        timeoutMs: 10000
+      });
+      res.json({
+        provider: 'colnect',
+        configured: true,
+        lang,
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        hasMore: result.hasMore,
+        items: result.items
+      });
+    } catch (err) {
+      const msg = sanitizeColnectErrorMessage(err, config.apiKey);
+      const status = msg.includes('Adj meg') ? 400 : 502;
+      res.status(status).json({
+        error: msg,
+        code: status === 400 ? 'COLNECT_BAD_QUERY' : 'COLNECT_UPSTREAM_ERROR'
+      });
+    }
+  });
+
+  app.get('/api/colnect/item/:id', async (req: Request, res: Response) => {
+    const config = getColnectConfigFromEnv(envSource);
+    const lang = normalizeColnectLang(getQueryString(req.query.lang) || 'hu');
+    const idParam = String(req.params.id || '').trim();
+
+    if (!/^\d{1,12}$/.test(idParam)) {
+      res.status(400).json({
+        error: 'Érvénytelen Colnect azonosító.',
+        code: 'COLNECT_INVALID_ID'
+      });
+      return;
+    }
+
+    if (!config.configured) {
+      res.status(503).json({
+        error: 'A Colnect API kulcs (COLNECT_API_KEY) nincs beállítva a szerveren.',
+        code: 'COLNECT_NOT_CONFIGURED'
+      });
+      return;
+    }
+
+    try {
+      const item = await getColnectStampDetails({
+        colnectId: idParam,
+        lang,
+        env: envSource,
+        fetchFn: fetchImpl,
+        timeoutMs: 10000
+      });
+      if (!item) {
+        res.status(404).json({
+          error: 'A keresett bélyeg nem található a Colnect adatbázisában.',
+          code: 'COLNECT_NOT_FOUND'
+        });
+        return;
+      }
+      res.json({ configured: true, lang, item });
+    } catch (err) {
+      res.status(502).json({
+        error: sanitizeColnectErrorMessage(err, config.apiKey),
+        code: 'COLNECT_UPSTREAM_ERROR'
+      });
+    }
+  });
+
+  app.get('/api/colnect/image', async (req: Request, res: Response) => {
+    const targetUrl = getQueryString(req.query.url);
+    if (!isValidColnectImageUrl(targetUrl)) {
+      res.status(400).json({
+        error: 'Érvénytelen vagy nem engedélyezett Colnect kép URL.',
+        code: 'COLNECT_INVALID_IMAGE_URL'
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    try {
+      const config = getColnectConfigFromEnv(envSource);
+      const upstream = await fetchImpl(targetUrl, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          'User-Agent': config.userAgent || DEFAULT_COLNECT_USER_AGENT,
+          Accept: 'image/jpeg,image/png,image/webp,image/gif'
+        },
+        signal: controller.signal
+      });
+
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Képbetöltési hiba (HTTP ${upstream.status}).` });
+        return;
+      }
+
+      const contentTypeHeader = String(upstream.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_PROXY_IMAGE_TYPES.has(contentTypeHeader)) {
+        res.status(415).json({ error: 'Nem támogatott képtípus érkezett a Colnect szerverről.' });
+        return;
+      }
+
+      const declaredLength = Number(upstream.headers.get('content-length') || '0');
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_IMAGE_BYTES) {
+        res.status(413).json({ error: 'A Colnect kép mérete meghaladja a 5 MB határt.' });
+        return;
+      }
+
+      const arrayBuffer = await upstream.arrayBuffer();
+      if (arrayBuffer.byteLength > MAX_PROXY_IMAGE_BYTES) {
+        res.status(413).json({ error: 'A Colnect kép mérete meghaladja a 5 MB határt.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', contentTypeHeader);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(Buffer.from(arrayBuffer));
+    } catch {
+      res.status(502).json({ error: 'Nem sikerült lekérni a Colnect előnézeti képet.' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API végpont nem található.' });
+  });
+
+  if (isProd) {
+    app.use(express.static(distDir, { index: 'index.html' }));
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (req.path.startsWith('/api/') || path.extname(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      const indexPath = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        res.status(404).end();
+      }
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      root: rootDir,
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR !== 'true'
+      },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  }
+
+  return app;
+}
+
+const isMainExecution =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainExecution) {
+  const port = Number(process.env.PORT || 3000);
+  createApp()
+    .then((app) => {
+      app.listen(port, '0.0.0.0', () => {
+        console.log(`Bélyegtár szerver fut: http://0.0.0.0:${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Szerver indítási hiba:', err);
+      process.exit(1);
+    });
+}

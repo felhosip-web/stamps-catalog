@@ -1,4 +1,9 @@
-import { assessStampDuplicate, prepareDuplicateCandidate } from './stamp-validation.js';
+import {
+  assessStampDuplicate,
+  normalizeColnectNumberInput,
+  normalizeWnsNumberInput,
+  prepareDuplicateCandidate
+} from './stamp-validation.js';
 import { assessImageSimilarity } from './image-similarity.js';
 
 const DB_NAME = 'BelyegtarDB';
@@ -408,11 +413,38 @@ function normalizeReminderDays(value) {
   return Math.floor(num);
 }
 
+export const COLNECT_SUPPORTED_LANGS = ['hu', 'en', 'de', 'fr'];
+export const COLNECT_PAGE_SIZES = [10, 20, 30, 50];
+
+function normalizeColnectLang(value) {
+  const clean = String(value || '').trim().toLowerCase();
+  return COLNECT_SUPPORTED_LANGS.includes(clean) ? clean : 'hu';
+}
+
+function normalizeColnectAutoFillMode(value) {
+  return value === 'overwrite' ? 'overwrite' : 'empty-only';
+}
+
+function normalizeColnectDefaultCountry(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+}
+
+function normalizeColnectPageSize(value) {
+  const num = Number(value);
+  return COLNECT_PAGE_SIZES.includes(num) ? num : 20;
+}
+
 function createDefaultSettings() {
   return {
     types: [...DEFAULT_TYPES],
     conditions: [...DEFAULT_CONDITIONS],
-    reminderDays: DEFAULT_REMINDER_DAYS
+    reminderDays: DEFAULT_REMINDER_DAYS,
+    colnectEnabled: true,
+    colnectLang: 'hu',
+    colnectAutoFillMode: 'empty-only',
+    colnectDefaultCountry: '',
+    colnectPageSize: 20,
+    colnectIncludeNotes: true
   };
 }
 
@@ -420,7 +452,13 @@ function cloneSettings(settings) {
   return {
     types: [...settings.types],
     conditions: [...settings.conditions],
-    reminderDays: settings.reminderDays
+    reminderDays: settings.reminderDays,
+    colnectEnabled: Boolean(settings.colnectEnabled),
+    colnectLang: normalizeColnectLang(settings.colnectLang),
+    colnectAutoFillMode: normalizeColnectAutoFillMode(settings.colnectAutoFillMode),
+    colnectDefaultCountry: normalizeColnectDefaultCountry(settings.colnectDefaultCountry),
+    colnectPageSize: normalizeColnectPageSize(settings.colnectPageSize),
+    colnectIncludeNotes: typeof settings.colnectIncludeNotes === 'boolean' ? settings.colnectIncludeNotes : true
   };
 }
 
@@ -429,7 +467,13 @@ function normalizeSettings(parsed) {
   return {
     types: Array.isArray(parsed.types) && parsed.types.length > 0 ? [...parsed.types] : [...DEFAULT_TYPES],
     conditions: Array.isArray(parsed.conditions) && parsed.conditions.length > 0 ? [...parsed.conditions] : [...DEFAULT_CONDITIONS],
-    reminderDays: normalizeReminderDays(parsed.reminderDays)
+    reminderDays: normalizeReminderDays(parsed.reminderDays),
+    colnectEnabled: typeof parsed.colnectEnabled === 'boolean' ? parsed.colnectEnabled : true,
+    colnectLang: normalizeColnectLang(parsed.colnectLang),
+    colnectAutoFillMode: normalizeColnectAutoFillMode(parsed.colnectAutoFillMode),
+    colnectDefaultCountry: normalizeColnectDefaultCountry(parsed.colnectDefaultCountry),
+    colnectPageSize: normalizeColnectPageSize(parsed.colnectPageSize),
+    colnectIncludeNotes: typeof parsed.colnectIncludeNotes === 'boolean' ? parsed.colnectIncludeNotes : true
   };
 }
 
@@ -755,6 +799,8 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
         db: Math.max(1, parseInt(stampData.db, 10) || 1),
         katalogusszam: String(stampData.katalogusszam || '').trim(),
         blokkSorszam: String(stampData.blokkSorszam || '').trim(),
+        wnsSzam: normalizeWnsNumberInput(stampData.wnsSzam),
+        colnectSzam: normalizeColnectNumberInput(stampData.colnectSzam),
         hely: String(stampData.hely || '').trim(),
         becsultErtek: stampData.becsultErtek === '' || stampData.becsultErtek === null || stampData.becsultErtek === undefined
           ? null
@@ -1171,7 +1217,9 @@ export async function findPotentialDuplicateStamps(
   if (
     !preparedCandidate.nameFold &&
     !preparedCandidate.catalogKey &&
-    !preparedCandidate.blockKey
+    !preparedCandidate.blockKey &&
+    !preparedCandidate.wnsKey &&
+    !preparedCandidate.colnectKey
   ) {
     return {
       totalMatches: 0,
@@ -1238,6 +1286,8 @@ export async function findPotentialDuplicateStamps(
               db: record.db || 1,
               katalogusszam: record.katalogusszam || '',
               blokkSorszam: record.blokkSorszam || '',
+              wnsSzam: record.wnsSzam || '',
+              colnectSzam: record.colnectSzam || '',
               hely: record.hely || '',
               becsultErtek: record.becsultErtek ?? null,
               megjegyzes: record.megjegyzes || '',
@@ -1802,6 +1852,8 @@ function matchesStampFilters(s, { searchLower = '', filterType = '', filterCondi
       s.allapot,
       s.katalogusszam,
       s.blokkSorszam,
+      s.wnsSzam,
+      s.colnectSzam,
       s.hely,
       s.megjegyzes
     ]
@@ -2923,6 +2975,8 @@ export async function importBatchInTransaction(items, options = {}) {
               db: Math.max(1, parseInt(item.record.db, 10) || 1),
               katalogusszam: String(item.record.katalogusszam || '').trim(),
               blokkSorszam: String(item.record.blokkSorszam || '').trim(),
+              wnsSzam: normalizeWnsNumberInput(item.record.wnsSzam),
+              colnectSzam: normalizeColnectNumberInput(item.record.colnectSzam),
               hely: String(item.record.hely || '').trim(),
               becsultErtek:
                 item.record.becsultErtek === '' ||

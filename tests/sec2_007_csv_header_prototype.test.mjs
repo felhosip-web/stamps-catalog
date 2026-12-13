@@ -359,6 +359,7 @@ const EXPECTED_DB_STAMP_KEYS = [
   'allapot',
   'becsultErtek',
   'blokkSorszam',
+  'colnectSzam',
   'db',
   'ev',
   'hely',
@@ -370,7 +371,8 @@ const EXPECTED_DB_STAMP_KEYS = [
   'modositva',
   'sorozatNeve',
   'tipus',
-  'uuid'
+  'uuid',
+  'wnsSzam'
 ];
 
 const tests = [];
@@ -658,6 +660,8 @@ test('SEC2-007-10: Standard exported CSV preserves header format and re-imports 
     db: 2,
     katalogusszam: 'Mi-3910',
     blokkSorszam: '1',
+    wnsSzam: 'KR042.88',
+    colnectSzam: '123456',
     hely: 'Olimpiai album',
     becsultErtek: 1850,
     megjegyzes: 'Hibátlan ívszéli',
@@ -671,7 +675,7 @@ test('SEC2-007-10: Standard exported CSV preserves header format and re-imports 
   const exportedText = await exported.blob.text();
   assert.ok(
     exportedText.startsWith(
-      'id;uuid;év;megnevezés;sorozatNeve;típus;állapot;db;katalógusszám;blokkSorszám;hely;becsültÉrték;megjegyzés;létrehozva;módosítva\r\n'
+      'id;uuid;év;megnevezés;sorozatNeve;típus;állapot;db;katalógusszám;blokkSorszám;hely;becsültÉrték;megjegyzés;létrehozva;módosítva;wnsSzám;colnectSzám\r\n'
     )
   );
 
@@ -696,6 +700,8 @@ test('SEC2-007-10: Standard exported CSV preserves header format and re-imports 
   assert.equal(stamps[0].db, original.db);
   assert.equal(stamps[0].katalogusszam, original.katalogusszam);
   assert.equal(stamps[0].blokkSorszam, original.blokkSorszam);
+  assert.equal(stamps[0].wnsSzam, original.wnsSzam);
+  assert.equal(stamps[0].colnectSzam, original.colnectSzam);
   assert.equal(stamps[0].hely, original.hely);
   assert.equal(stamps[0].becsultErtek, original.becsultErtek);
   assert.equal(stamps[0].megjegyzes, original.megjegyzes);

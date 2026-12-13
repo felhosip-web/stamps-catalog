@@ -6,6 +6,8 @@ export const STAMP_FIELD_LIMITS = Object.freeze({
   sorozatNeveMax: 200,
   katalogusszamMax: 100,
   blokkSorszamMax: 100,
+  wnsSzamMax: 60,
+  colnectSzamMax: 60,
   helyMax: 200,
   megjegyzesMax: 2000,
   dbMin: 1,
@@ -54,6 +56,50 @@ export function normalizeCatalogKey(value) {
  */
 export function normalizeBlockKey(value) {
   return normalizeFoldText(value).replace(/[\s\-./]+/g, '');
+}
+
+/**
+ * Extracts and normalizes a Colnect stamp identifier (accepts raw ID/code or full Colnect stamp URL).
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeColnectNumberInput(value) {
+  const trimmed = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!trimmed) return '';
+  const urlMatch = /^https?:\/\/(?:www\.)?colnect\.com\/(?:[a-z]{2,5}\/)?stamps\/stamp\/(\d+)(?:-[^\s?#]*)?(?:[?#].*)?$/i.exec(
+    trimmed
+  );
+  if (urlMatch) {
+    return urlMatch[1];
+  }
+  return trimmed;
+}
+
+/**
+ * Normalizes a WNS number string for storage/display.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeWnsNumberInput(value) {
+  return String(value ?? '').trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * Normalizes WNS code for comparison (e.g. "HU 001.12" -> "hu00112").
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeWnsKey(value) {
+  return normalizeFoldText(value).replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Normalizes Colnect ID/code for comparison.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeColnectKey(value) {
+  return normalizeFoldText(normalizeColnectNumberInput(value)).replace(/[^a-z0-9]/g, '');
 }
 
 /**
@@ -137,6 +183,8 @@ export function validateStampYear(rawEv, currentYear = new Date().getFullYear())
  *     allapot: string,
  *     katalogusszam: string,
  *     blokkSorszam: string,
+ *     wnsSzam: string,
+ *     colnectSzam: string,
  *     hely: string,
  *     becsultErtek: number | null,
  *     megjegyzes: string
@@ -158,6 +206,8 @@ export function validateStampFormInput(raw, options = {}) {
     'allapot',
     'katalogusszam',
     'blokkSorszam',
+    'wnsSzam',
+    'colnectSzam',
     'hely',
     'becsultErtek',
     'megjegyzes'
@@ -223,6 +273,20 @@ export function validateStampFormInput(raw, options = {}) {
     errors.blokkSorszam = `A blokk sorszám legfeljebb ${STAMP_FIELD_LIMITS.blokkSorszamMax} karakter lehet.`;
   }
 
+  const wnsSzam = normalizeWnsNumberInput(raw?.wnsSzam);
+  if (wnsSzam.length > STAMP_FIELD_LIMITS.wnsSzamMax) {
+    errors.wnsSzam = `A WNS szám legfeljebb ${STAMP_FIELD_LIMITS.wnsSzamMax} karakter lehet.`;
+  } else if (wnsSzam && !/^[A-Za-z0-9._/\-\s]+$/.test(wnsSzam)) {
+    errors.wnsSzam = 'A WNS szám csak betűt, számot, pontot, kötőjelet és perjelet tartalmazhat (pl. HU001.12).';
+  }
+
+  const colnectSzam = normalizeColnectNumberInput(raw?.colnectSzam);
+  if (colnectSzam.length > STAMP_FIELD_LIMITS.colnectSzamMax) {
+    errors.colnectSzam = `A Colnect szám legfeljebb ${STAMP_FIELD_LIMITS.colnectSzamMax} karakter lehet.`;
+  } else if (colnectSzam && !/^[A-Za-z0-9._/\-\s]+$/.test(colnectSzam)) {
+    errors.colnectSzam = 'A Colnect szám csak számot, betűt, pontot vagy kötőjelet tartalmazhat (vagy colnect.com linket).';
+  }
+
   const hely = String(raw?.hely ?? '').trim().replace(/\s+/g, ' ');
   if (hely.length > STAMP_FIELD_LIMITS.helyMax) {
     errors.hely = `A tárolási hely legfeljebb ${STAMP_FIELD_LIMITS.helyMax} karakter lehet.`;
@@ -267,6 +331,8 @@ export function validateStampFormInput(raw, options = {}) {
       allapot,
       katalogusszam,
       blokkSorszam,
+      wnsSzam,
+      colnectSzam,
       hely,
       becsultErtek: parsedErtek,
       megjegyzes
@@ -384,7 +450,9 @@ export function prepareDuplicateCandidate(candidate) {
     typeFold: normalizeFoldText(candidate?.tipus),
     conditionFold: normalizeFoldText(candidate?.allapot),
     catalogKey: normalizeCatalogKey(candidate?.katalogusszam),
-    blockKey: normalizeBlockKey(candidate?.blokkSorszam)
+    blockKey: normalizeBlockKey(candidate?.blokkSorszam),
+    wnsKey: normalizeWnsKey(candidate?.wnsSzam),
+    colnectKey: normalizeColnectKey(candidate?.colnectSzam)
   };
 }
 
@@ -402,7 +470,8 @@ export function assessStampDuplicate(candidateOrPrepared, existing) {
     candidateOrPrepared &&
     typeof candidateOrPrepared === 'object' &&
     'nameFold' in candidateOrPrepared &&
-    'catalogKey' in candidateOrPrepared
+    'catalogKey' in candidateOrPrepared &&
+    'wnsKey' in candidateOrPrepared
       ? /** @type {ReturnType<typeof prepareDuplicateCandidate>} */ (candidateOrPrepared)
       : prepareDuplicateCandidate(candidateOrPrepared);
 
@@ -417,6 +486,8 @@ export function assessStampDuplicate(candidateOrPrepared, existing) {
   const exConditionFold = normalizeFoldText(existing.allapot);
   const exCatalogKey = normalizeCatalogKey(existing.katalogusszam);
   const exBlockKey = normalizeBlockKey(existing.blokkSorszam);
+  const exWnsKey = normalizeWnsKey(existing.wnsSzam);
+  const exColnectKey = normalizeColnectKey(existing.colnectSzam);
 
   const exactName = Boolean(cand.nameFold && exNameFold && cand.nameFold === exNameFold);
   const sameEv = Boolean(cand.ev && exEv && cand.ev === exEv);
@@ -431,6 +502,12 @@ export function assessStampDuplicate(candidateOrPrepared, existing) {
   );
   const sameBlock = Boolean(
     cand.blockKey.length >= 2 && exBlockKey.length >= 2 && cand.blockKey === exBlockKey
+  );
+  const sameWns = Boolean(
+    cand.wnsKey.length >= 3 && exWnsKey.length >= 3 && cand.wnsKey === exWnsKey
+  );
+  const sameColnect = Boolean(
+    cand.colnectKey.length >= 2 && exColnectKey.length >= 2 && cand.colnectKey === exColnectKey
   );
 
   // Fast pre-filter before string edit distance:
@@ -449,8 +526,22 @@ export function assessStampDuplicate(candidateOrPrepared, existing) {
   /** @type {'exact' | 'similar' | null} */
   let matchKind = null;
 
+  const sameVariant =
+    (!cand.typeFold || !exTypeFold || sameType) &&
+    (!cand.conditionFold || !exConditionFold || sameCondition);
+
   // 1. Exact duplicate rules
-  if (exactName && !differentEv && sameType && sameCondition && (sameEv || (!cand.ev && !exEv))) {
+  if (sameColnect || sameWns) {
+    matchKind = sameVariant ? 'exact' : 'similar';
+    score = sameVariant ? (sameColnect && sameWns ? 100 : 98) : 90;
+    if (sameColnect) reasons.push('Azonos Colnect szám');
+    if (sameWns) reasons.push('Azonos WNS szám');
+    if (exactName) reasons.push('Azonos megnevezés');
+    if (sameEv) reasons.push('Azonos évjárat');
+    if (sameCatalog) reasons.push('Azonos katalógusszám');
+    if (cand.conditionFold && exConditionFold && !sameCondition) reasons.push('Eltérő állapot');
+    if (cand.typeFold && exTypeFold && !sameType) reasons.push('Eltérő típus');
+  } else if (exactName && !differentEv && sameType && sameCondition && (sameEv || (!cand.ev && !exEv))) {
     matchKind = 'exact';
     score = sameCatalog ? 100 : 98;
     reasons.push(sameEv ? 'Azonos megnevezés és évjárat' : 'Azonos megnevezés');
@@ -467,9 +558,6 @@ export function assessStampDuplicate(candidateOrPrepared, existing) {
     sameCatalog &&
     (sameEv || exactName || nameSimilarity >= 0.65 || (sameType && sameCondition))
   ) {
-    const sameVariant =
-      (!cand.typeFold || !exTypeFold || sameType) &&
-      (!cand.conditionFold || !exConditionFold || sameCondition);
     matchKind = sameVariant && (exactName || sameEv || sameCondition) ? 'exact' : 'similar';
     score = matchKind === 'exact' ? 94 : 88;
     reasons.push('Azonos katalógusszám');

@@ -48,7 +48,17 @@ import {
   getInstallGuideContent,
   isStandaloneDisplayMode
 } from './pwa-install.js';
-import { validateStampFormInput } from './stamp-validation.js';
+import {
+  buildColnectFormPatch,
+  buildColnectImageProxyUrl,
+  buildColnectItemWebUrl,
+  buildWnsItemWebUrl,
+  normalizeColnectLang
+} from './colnect-client.js';
+import {
+  normalizeColnectNumberInput,
+  validateStampFormInput
+} from './stamp-validation.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -131,7 +141,14 @@ const state = {
   listQueryToken: 0,
   activeListAbort: /** @type {AbortController | null} */ (null),
   searchDebounceTimer: /** @type {number | null} */ (null),
-  summaryAbort: /** @type {AbortController | null} */ (null)
+  summaryAbort: /** @type {AbortController | null} */ (null),
+
+  // Colnect API identification state
+  colnectResults: /** @type {Array<Record<string, any>>} */ ([]),
+  colnectPage: 1,
+  colnectHasMore: false,
+  colnectTotal: 0,
+  colnectSearchInFlight: false
 };
 
 /** @type {HTMLElement | null} */
@@ -391,6 +408,8 @@ const FORM_VALIDATED_FIELDS = [
   'allapot',
   'katalogusszam',
   'blokkSorszam',
+  'wnsSzam',
+  'colnectSzam',
   'hely',
   'becsultErtek',
   'megjegyzes'
@@ -443,6 +462,8 @@ function formatStampComparisonMeta(stamp) {
   parts.push(`${formatNumber(stamp.db || 1)} db`);
   if (stamp.katalogusszam) parts.push(`Kat.: ${stamp.katalogusszam}`);
   if (stamp.blokkSorszam) parts.push(`Blokk: ${stamp.blokkSorszam}`);
+  if (stamp.wnsSzam) parts.push(`WNS: ${stamp.wnsSzam}`);
+  if (stamp.colnectSzam) parts.push(`Colnect: #${stamp.colnectSzam}`);
   if (stamp.hely) parts.push(`Hely: ${stamp.hely}`);
   const valLabel = formatCurrency(stamp.becsultErtek);
   if (valLabel) parts.push(valLabel);
@@ -1568,6 +1589,8 @@ function createStampCardElement(stamp, idx) {
   if (stamp.sorozatNeve) metaParts.push(stamp.sorozatNeve);
   if (stamp.tipus) metaParts.push(stamp.tipus);
   if (stamp.allapot) metaParts.push(stamp.allapot);
+  if (stamp.wnsSzam) metaParts.push(`WNS: ${stamp.wnsSzam}`);
+  if (stamp.colnectSzam) metaParts.push(`Colnect #${stamp.colnectSzam}`);
   metaParts.push(`${stamp.db || 1} db`);
 
   const valueText = formatCurrency(stamp.becsultErtek);
@@ -2289,10 +2312,17 @@ async function openNewStampForm(prefill = null) {
 
   $('field-katalogusszam').value = prefill?.katalogusszam || '';
   $('field-blokkSorszam').value = prefill?.blokkSorszam || '';
+  $('field-wnsSzam').value = prefill?.wnsSzam || '';
+  $('field-colnectSzam').value = prefill?.colnectSzam || '';
   $('field-hely').value = prefill?.hely || '';
   $('field-becsultErtek').value =
     prefill?.becsultErtek !== null && prefill?.becsultErtek !== undefined ? String(prefill.becsultErtek) : '';
   $('field-megjegyzes').value = prefill?.megjegyzes || '';
+
+  const colnectIdentifyBtn = $('form-colnect-identify-btn');
+  if (colnectIdentifyBtn) {
+    colnectIdentifyBtn.hidden = !state.settings.colnectEnabled;
+  }
 
   setActiveView('form', { focusForm: true });
 }
@@ -2345,10 +2375,17 @@ async function openEditStampForm(stampId) {
 
   $('field-katalogusszam').value = stamp.katalogusszam || '';
   $('field-blokkSorszam').value = stamp.blokkSorszam || '';
+  $('field-wnsSzam').value = stamp.wnsSzam || '';
+  $('field-colnectSzam').value = stamp.colnectSzam || '';
   $('field-hely').value = stamp.hely || '';
   $('field-becsultErtek').value =
     stamp.becsultErtek !== null && stamp.becsultErtek !== undefined ? String(stamp.becsultErtek) : '';
   $('field-megjegyzes').value = stamp.megjegyzes || '';
+
+  const colnectIdentifyBtn = $('form-colnect-identify-btn');
+  if (colnectIdentifyBtn) {
+    colnectIdentifyBtn.hidden = !state.settings.colnectEnabled;
+  }
 
   setActiveView('form', { focusForm: true });
 
@@ -2518,6 +2555,8 @@ async function handleFormSubmit(e) {
       allapot: /** @type {HTMLSelectElement} */ ($('field-allapot')).value,
       katalogusszam: /** @type {HTMLInputElement} */ ($('field-katalogusszam')).value,
       blokkSorszam: /** @type {HTMLInputElement} */ ($('field-blokkSorszam')).value,
+      wnsSzam: /** @type {HTMLInputElement} */ ($('field-wnsSzam')).value,
+      colnectSzam: /** @type {HTMLInputElement} */ ($('field-colnectSzam')).value,
       hely: /** @type {HTMLInputElement} */ ($('field-hely')).value,
       becsultErtek: ertekInput.value,
       megjegyzes: /** @type {HTMLTextAreaElement} */ ($('field-megjegyzes')).value
@@ -2775,6 +2814,8 @@ async function openDetailModal(stampId) {
     { label: 'Állapot', value: stamp.allapot || '—' },
     { label: 'Katalógusszám', value: stamp.katalogusszam || '—' },
     { label: 'Blokk sorszám', value: stamp.blokkSorszam || '—' },
+    { label: 'WNS szám', value: stamp.wnsSzam || '—' },
+    { label: 'Colnect szám', value: stamp.colnectSzam || '—' },
     { label: 'Tárolási hely', value: stamp.hely || '—' },
     { label: 'Becsült érték', value: formatCurrency(stamp.becsultErtek) || '—' },
     { label: 'Megjegyzés', value: stamp.megjegyzes || '—', full: true },
@@ -2782,6 +2823,24 @@ async function openDetailModal(stampId) {
     { label: 'Módosítva', value: formatDateTime(stamp.modositva) },
     { label: 'UUID', value: stamp.uuid || '—', full: true }
   ];
+
+  const colnectExtUrl = buildColnectItemWebUrl(stamp.colnectSzam, state.settings.colnectLang);
+  const wnsExtUrl = buildWnsItemWebUrl(stamp.wnsSzam);
+  const extLinks = [];
+  if (colnectExtUrl) {
+    extLinks.push(
+      `<a href="${escapeHtml(colnectExtUrl)}" target="_blank" rel="noopener noreferrer" class="detail-ext-link">Megnyitás Colnect-en ↗</a>`
+    );
+  }
+  if (wnsExtUrl) {
+    extLinks.push(
+      `<a href="${escapeHtml(wnsExtUrl)}" target="_blank" rel="noopener noreferrer" class="detail-ext-link">WNS katalógus ↗</a>`
+    );
+  }
+  const extLinksHtml =
+    extLinks.length > 0
+      ? `<div class="detail-kv-item is-full"><span class="detail-kv-label">Külső hivatkozások</span><div class="detail-ext-links">${extLinks.join('')}</div></div>`
+      : '';
 
   const kvHtml = `
     <div class="detail-kv-grid">
@@ -2795,6 +2854,7 @@ async function openDetailModal(stampId) {
         `
         )
         .join('')}
+      ${extLinksHtml}
     </div>
   `;
 
@@ -2964,7 +3024,397 @@ function renderSettingsView() {
       : 'A böngésző nem támogatja a storage.persist() lekérdezést.';
   $('storage-persist-status').textContent = `${persistLabel} Jelenlegi tárhelyhasználat: ${mbUsed} MB.`;
 
+  const colnectEnabledInput = /** @type {HTMLInputElement | null} */ ($('setting-colnect-enabled'));
+  if (colnectEnabledInput) {
+    colnectEnabledInput.checked = Boolean(state.settings.colnectEnabled);
+  }
+  const colnectIncludeNotesInput = /** @type {HTMLInputElement | null} */ ($('setting-colnect-include-notes'));
+  if (colnectIncludeNotesInput) {
+    colnectIncludeNotesInput.checked = state.settings.colnectIncludeNotes !== false;
+  }
+  const colnectLangSelect = /** @type {HTMLSelectElement | null} */ ($('setting-colnect-lang'));
+  if (colnectLangSelect) {
+    colnectLangSelect.value = normalizeColnectLang(state.settings.colnectLang);
+  }
+  const colnectAutoFillSelect = /** @type {HTMLSelectElement | null} */ ($('setting-colnect-autofill'));
+  if (colnectAutoFillSelect) {
+    colnectAutoFillSelect.value = state.settings.colnectAutoFillMode === 'overwrite' ? 'overwrite' : 'empty-only';
+  }
+  const colnectCountryInput = /** @type {HTMLInputElement | null} */ ($('setting-colnect-country'));
+  if (colnectCountryInput) {
+    colnectCountryInput.value = String(state.settings.colnectDefaultCountry || '');
+  }
+  const colnectPageSizeSelect = /** @type {HTMLSelectElement | null} */ ($('setting-colnect-page-size'));
+  if (colnectPageSizeSelect) {
+    colnectPageSizeSelect.value = String(state.settings.colnectPageSize || 20);
+  }
+  refreshColnectServerStatus({ probe: false });
+
   updatePwaInstallUI();
+}
+
+function setColnectStatusBanner(el, tone, text) {
+  if (!el) return;
+  el.classList.remove('is-ok', 'is-warn', 'is-error');
+  if (tone === 'ok') el.classList.add('is-ok');
+  else if (tone === 'warn') el.classList.add('is-warn');
+  else if (tone === 'error') el.classList.add('is-error');
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+async function refreshColnectServerStatus({ probe = false } = {}) {
+  const statusEl = $('colnect-server-status');
+  const testBtn = /** @type {HTMLButtonElement | null} */ ($('colnect-test-btn'));
+  if (!statusEl) return;
+
+  if (!navigator.onLine) {
+    setColnectStatusBanner(
+      statusEl,
+      'warn',
+      'Offline mód: a Colnect API azonosításhoz aktív internetkapcsolat szükséges.'
+    );
+    return;
+  }
+
+  if (probe && testBtn) {
+    testBtn.disabled = true;
+    setColnectStatusBanner(statusEl, '', 'Kapcsolat tesztelése a Colnect szerverrel…');
+  }
+
+  try {
+    const lang = normalizeColnectLang(state.settings.colnectLang);
+    const resp = await fetch(`/api/colnect/status?lang=${encodeURIComponent(lang)}${probe ? '&probe=1' : ''}`, {
+      headers: { Accept: 'application/json' }
+    });
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      setColnectStatusBanner(
+        statusEl,
+        'warn',
+        'A Colnect API háttérszolgáltatás ebben a statikus környezetben nem érhető el.'
+      );
+      return;
+    }
+
+    const data = await resp.json();
+    const authModeSuffix = data.authMode ? ` · adapter: ${data.authMode}` : '';
+    if (!data.configured) {
+      setColnectStatusBanner(
+        statusEl,
+        'warn',
+        `${data.message || 'A szerveren nincs beállítva a COLNECT_API_KEY környezeti változó.'}${authModeSuffix}`
+      );
+      if (probe) showToast('A COLNECT_API_KEY kulcs még nincs beállítva a szerveren.');
+      return;
+    }
+
+    if (probe) {
+      if (resp.ok && data.reachable) {
+        const extra = Number(data.countryCount) > 0 ? ` (${formatNumber(data.countryCount)} ország elérhető)` : '';
+        setColnectStatusBanner(statusEl, 'ok', `Sikeres kapcsolat a Colnect API-val${extra}${authModeSuffix}.`);
+        showToast('Colnect API kapcsolat rendben.');
+      } else {
+        setColnectStatusBanner(statusEl, 'error', data.message || 'Sikertelen Colnect API kapcsolat.');
+        showToast(data.message || 'Sikertelen Colnect API kapcsolat.');
+      }
+      return;
+    }
+
+    setColnectStatusBanner(
+      statusEl,
+      'ok',
+      `${data.message || 'A Colnect API kulcs be van állítva a szerveren.'}${authModeSuffix}`
+    );
+  } catch {
+    setColnectStatusBanner(
+      statusEl,
+      'warn',
+      'Nem sikerült elérni a Colnect API szervervégpontot.'
+    );
+    if (probe) showToast('Nem sikerült elérni a Colnect API szervervégpontot.');
+  } finally {
+    if (probe && testBtn) {
+      testBtn.disabled = false;
+    }
+  }
+}
+
+function openColnectIdentifyModal() {
+  if (!state.settings.colnectEnabled) {
+    showToast('A Colnect azonosítás ki van kapcsolva a Beállításokban.');
+    return;
+  }
+
+  const queryInput = /** @type {HTMLInputElement | null} */ ($('colnect-query-input'));
+  const countryInput = /** @type {HTMLInputElement | null} */ ($('colnect-country-input'));
+  const yearInput = /** @type {HTMLInputElement | null} */ ($('colnect-year-input'));
+  const codeInput = /** @type {HTMLInputElement | null} */ ($('colnect-code-input'));
+  const statusEl = $('colnect-modal-status');
+  const resultsEl = $('colnect-results-list');
+  const paginationBar = $('colnect-pagination-bar');
+
+  const nameVal = String(/** @type {HTMLInputElement} */ ($('field-megnevezes')).value || '').trim();
+  const seriesVal = String(/** @type {HTMLInputElement} */ ($('field-sorozatNeve')).value || '').trim();
+  const yearVal = String(/** @type {HTMLInputElement} */ ($('field-ev')).value || '').trim();
+  const colnectVal = String(/** @type {HTMLInputElement} */ ($('field-colnectSzam')).value || '').trim();
+  const wnsVal = String(/** @type {HTMLInputElement} */ ($('field-wnsSzam')).value || '').trim();
+  const catVal = String(/** @type {HTMLInputElement} */ ($('field-katalogusszam')).value || '').trim();
+
+  if (queryInput) queryInput.value = nameVal || seriesVal;
+  if (countryInput) countryInput.value = String(state.settings.colnectDefaultCountry || '');
+  if (yearInput) yearInput.value = yearVal;
+  if (codeInput) codeInput.value = colnectVal || wnsVal || catVal;
+
+  state.colnectResults = [];
+  state.colnectPage = 1;
+  state.colnectHasMore = false;
+  state.colnectTotal = 0;
+  if (resultsEl) resultsEl.innerHTML = '';
+  if (paginationBar) paginationBar.hidden = true;
+  if (statusEl) {
+    if (!navigator.onLine) {
+      setColnectStatusBanner(statusEl, 'warn', 'Offline mód: a Colnect kereséshez internetkapcsolat szükséges.');
+    } else {
+      statusEl.textContent = '';
+      statusEl.hidden = true;
+    }
+  }
+
+  openManagedModal('colnect-identify-modal', 'colnect-query-input', () => {
+    state.colnectResults = [];
+    state.colnectPage = 1;
+    state.colnectHasMore = false;
+    state.colnectTotal = 0;
+  });
+}
+
+function closeColnectIdentifyModal(restoreFocus = true) {
+  closeManagedModal('colnect-identify-modal', {
+    restoreFocus,
+    fallbackFocusEl: $('form-colnect-identify-btn') || $('field-megnevezes')
+  });
+}
+
+function renderColnectSearchResults(items) {
+  const listEl = $('colnect-results-list');
+  if (!listEl) return;
+
+  if (!items || items.length === 0) {
+    listEl.innerHTML = '';
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((item, idx) => {
+      const proxyThumb = buildColnectImageProxyUrl(item.rawImageUrl);
+      const metaParts = [];
+      if (item.year) metaParts.push(item.year);
+      if (item.country) metaParts.push(item.country);
+      if (item.series) metaParts.push(`Sorozat: ${item.series}`);
+      if (item.catalogCodes) metaParts.push(`Kat.: ${item.catalogCodes}`);
+      if (item.wnsNumber) metaParts.push(`WNS: ${item.wnsNumber}`);
+      if (item.faceValue) metaParts.push(`Névérték: ${item.faceValue}`);
+
+      return `
+        <article class="colnect-result-card">
+          <div class="colnect-result-thumb-wrap">
+            ${
+              proxyThumb
+                ? `<img src="${escapeHtml(proxyThumb)}" class="colnect-result-thumb" alt="${escapeHtml(item.title)}" loading="lazy" />`
+                : '<span class="colnect-result-thumb-empty">Nincs kép</span>'
+            }
+          </div>
+          <div class="colnect-result-body">
+            <div class="colnect-result-top">
+              ${item.colnectId ? `<span class="mono-id">#${escapeHtml(item.colnectId)}</span>` : ''}
+              ${item.year ? `<span class="duplicate-reason-tag tabular">${escapeHtml(item.year)}</span>` : ''}
+            </div>
+            <h3 class="colnect-result-title">${escapeHtml(item.title)}</h3>
+            ${metaParts.length > 0 ? `<div class="colnect-result-meta">${escapeHtml(metaParts.join(' · '))}</div>` : ''}
+            <div class="colnect-result-actions">
+              <button type="button" class="btn btn-primary btn-compact" data-colnect-apply="${idx}">
+                Adatok átvétele
+              </button>
+              ${
+                item.colnectUrl
+                  ? `<a href="${escapeHtml(item.colnectUrl)}" target="_blank" rel="noopener noreferrer" class="detail-ext-link">Colnect oldal ↗</a>`
+                  : ''
+              }
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+async function fetchColnectSearchPage({ append = false } = {}) {
+  if (state.colnectSearchInFlight) return;
+
+  const statusEl = $('colnect-modal-status');
+  const resultsEl = $('colnect-results-list');
+  const paginationBar = $('colnect-pagination-bar');
+  const loadMoreBtn = /** @type {HTMLButtonElement | null} */ ($('colnect-load-more-btn'));
+  const submitBtn = /** @type {HTMLButtonElement | null} */ ($('colnect-search-submit-btn'));
+
+  if (!navigator.onLine) {
+    setColnectStatusBanner(statusEl, 'warn', 'Offline módban a Colnect keresés nem érhető el.');
+    return;
+  }
+
+  const queryVal = String(/** @type {HTMLInputElement | null} */ ($('colnect-query-input'))?.value || '').trim();
+  const countryVal = String(/** @type {HTMLInputElement | null} */ ($('colnect-country-input'))?.value || '').trim();
+  const yearVal = String(/** @type {HTMLInputElement | null} */ ($('colnect-year-input'))?.value || '').trim();
+  const codeVal = String(/** @type {HTMLInputElement | null} */ ($('colnect-code-input'))?.value || '').trim();
+
+  if (!queryVal && !countryVal && !yearVal && !codeVal) {
+    setColnectStatusBanner(
+      statusEl,
+      'warn',
+      'Adj meg nevet/keresőszót, országot, évszámot vagy katalógus-/WNS-/Colnect-számot.'
+    );
+    return;
+  }
+
+  const targetPage = append ? state.colnectPage + 1 : 1;
+  const pageLimit = Number(state.settings.colnectPageSize) || 20;
+
+  const params = new URLSearchParams();
+  params.set('lang', normalizeColnectLang(state.settings.colnectLang));
+  params.set('page', String(targetPage));
+  params.set('limit', String(pageLimit));
+  if (queryVal) params.set('q', queryVal);
+  if (countryVal) params.set('country', countryVal);
+  if (yearVal) params.set('year', yearVal);
+
+  if (codeVal) {
+    const normalizedColnect = normalizeColnectNumberInput(codeVal);
+    const formWns = String(/** @type {HTMLInputElement | null} */ ($('field-wnsSzam'))?.value || '').trim();
+    if (/^\d{1,12}$/.test(normalizedColnect)) {
+      params.set('colnectId', normalizedColnect);
+    } else if (formWns && formWns.toLowerCase() === codeVal.toLowerCase()) {
+      params.set('wns', codeVal);
+    } else {
+      params.set('catalog', codeVal);
+    }
+  }
+
+  state.colnectSearchInFlight = true;
+  if (submitBtn) submitBtn.disabled = true;
+  if (loadMoreBtn) loadMoreBtn.disabled = true;
+  if (!append) {
+    if (resultsEl) resultsEl.innerHTML = '';
+    if (paginationBar) paginationBar.hidden = true;
+    state.colnectResults = [];
+    state.colnectPage = 1;
+    state.colnectHasMore = false;
+    state.colnectTotal = 0;
+  }
+  setColnectStatusBanner(
+    statusEl,
+    '',
+    append ? 'További Colnect találatok betöltése…' : 'Keresés a Colnect adatbázisban…'
+  );
+
+  try {
+    const resp = await fetch(`/api/colnect/search?${params.toString()}`, {
+      headers: { Accept: 'application/json' }
+    });
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      setColnectStatusBanner(
+        statusEl,
+        'warn',
+        'A Colnect API végpont ebben a környezetben nem válaszol JSON-nal.'
+      );
+      return;
+    }
+
+    const data = await resp.json();
+    if (!resp.ok) {
+      const tone = data.code === 'COLNECT_NOT_CONFIGURED' ? 'warn' : 'error';
+      setColnectStatusBanner(
+        statusEl,
+        tone,
+        data.error || 'Nem sikerült lekérni a Colnect találatokat.'
+      );
+      return;
+    }
+
+    const incomingItems = Array.isArray(data.items) ? data.items : [];
+    const nextItems = append ? [...state.colnectResults, ...incomingItems] : incomingItems;
+    const total = Number.isFinite(Number(data.total)) ? Number(data.total) : nextItems.length;
+    const hasMore = Boolean(data.hasMore);
+
+    state.colnectResults = nextItems;
+    state.colnectPage = Number(data.page) || targetPage;
+    state.colnectTotal = total;
+    state.colnectHasMore = hasMore;
+
+    renderColnectSearchResults(nextItems);
+    if (paginationBar) {
+      paginationBar.hidden = !hasMore;
+    }
+
+    if (nextItems.length === 0) {
+      setColnectStatusBanner(statusEl, 'warn', 'Nincs találat a megadott keresési feltételekre.');
+    } else if (total > nextItems.length) {
+      setColnectStatusBanner(
+        statusEl,
+        'ok',
+        `${formatNumber(nextItems.length)} / ${formatNumber(total)} találat megjelenítve a Colnect katalógusból.`
+      );
+    } else {
+      setColnectStatusBanner(statusEl, 'ok', `${formatNumber(nextItems.length)} találat a Colnect katalógusból.`);
+    }
+  } catch {
+    setColnectStatusBanner(statusEl, 'error', 'Hálózati hiba történt a Colnect keresés során.');
+  } finally {
+    state.colnectSearchInFlight = false;
+    if (submitBtn) submitBtn.disabled = false;
+    if (loadMoreBtn) loadMoreBtn.disabled = false;
+  }
+}
+
+async function runColnectSearch(e) {
+  e.preventDefault();
+  await fetchColnectSearchPage({ append: false });
+}
+
+function applyColnectItemToForm(item) {
+  if (!item) return;
+
+  const currentValues = {
+    megnevezes: /** @type {HTMLInputElement} */ ($('field-megnevezes')).value,
+    ev: /** @type {HTMLInputElement} */ ($('field-ev')).value,
+    sorozatNeve: /** @type {HTMLInputElement} */ ($('field-sorozatNeve')).value,
+    katalogusszam: /** @type {HTMLInputElement} */ ($('field-katalogusszam')).value,
+    wnsSzam: /** @type {HTMLInputElement} */ ($('field-wnsSzam')).value,
+    colnectSzam: /** @type {HTMLInputElement} */ ($('field-colnectSzam')).value,
+    megjegyzes: /** @type {HTMLTextAreaElement} */ ($('field-megjegyzes')).value
+  };
+
+  const mode = state.settings.colnectAutoFillMode === 'overwrite' ? 'overwrite' : 'empty-only';
+  const includeNotes = state.settings.colnectIncludeNotes !== false;
+  const { patch, appliedFields } = buildColnectFormPatch(item, currentValues, mode, { includeNotes });
+
+  for (const [field, value] of Object.entries(patch)) {
+    const el = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ ($(`field-${field}`));
+    if (el) {
+      el.value = value;
+      setFieldValidationError(field, null);
+    }
+  }
+
+  if (appliedFields.length > 0) {
+    state.formDirty = true;
+    showToast(`Colnect adatok átvéve (${appliedFields.length} mező).`);
+  } else {
+    showToast('Minden célmező már ki volt töltve (csak üres mezők mód).');
+  }
+
+  closeColnectIdentifyModal(true);
 }
 
 function renderEditableOptionList(kind, listId, items) {
@@ -3454,6 +3904,8 @@ function bindEvents() {
         db: source.db,
         katalogusszam: source.katalogusszam,
         blokkSorszam: source.blokkSorszam,
+        wnsSzam: source.wnsSzam,
+        colnectSzam: source.colnectSzam,
         hely: source.hely,
         becsultErtek: source.becsultErtek,
         megjegyzes: source.megjegyzes
@@ -3712,6 +4164,71 @@ function bindEvents() {
     renderSettingsView();
   });
 
+  // Colnect API identification & settings events
+  $('form-colnect-identify-btn')?.addEventListener('click', openColnectIdentifyModal);
+  $('colnect-close-btn')?.addEventListener('click', () => closeColnectIdentifyModal(true));
+  $('colnect-identify-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('colnect-identify-modal')) {
+      closeColnectIdentifyModal(true);
+    }
+  });
+  $('colnect-search-form')?.addEventListener('submit', runColnectSearch);
+  $('colnect-load-more-btn')?.addEventListener('click', () => fetchColnectSearchPage({ append: true }));
+  $('colnect-results-list')?.addEventListener('click', (e) => {
+    const applyBtn = /** @type {HTMLElement} */ (e.target).closest('[data-colnect-apply]');
+    if (!applyBtn) return;
+    const idx = parseInt(applyBtn.getAttribute('data-colnect-apply') || '-1', 10);
+    const item = state.colnectResults[idx];
+    if (item) applyColnectItemToForm(item);
+  });
+
+  $('setting-colnect-enabled')?.addEventListener('change', (e) => {
+    const enabled = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    state.settings = saveSettings({ ...state.settings, colnectEnabled: enabled });
+    const btn = $('form-colnect-identify-btn');
+    if (btn) btn.hidden = !enabled;
+    showToast(enabled ? 'Colnect azonosítás engedélyezve.' : 'Colnect azonosítás elrejtve az űrlapról.');
+  });
+  $('setting-colnect-include-notes')?.addEventListener('change', (e) => {
+    const includeNotes = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    state.settings = saveSettings({ ...state.settings, colnectIncludeNotes: includeNotes });
+    showToast(
+      includeNotes
+        ? 'Ország, névérték és leírás átvétele a Megjegyzésbe engedélyezve.'
+        : 'A Megjegyzés mező nem töltődik fel Colnect-adatokból.'
+    );
+  });
+  $('setting-colnect-lang')?.addEventListener('change', (e) => {
+    const lang = /** @type {HTMLSelectElement} */ (e.target).value;
+    state.settings = saveSettings({ ...state.settings, colnectLang: lang });
+    showToast(`Colnect nyelv: ${state.settings.colnectLang}`);
+  });
+  $('setting-colnect-autofill')?.addEventListener('change', (e) => {
+    const mode = /** @type {HTMLSelectElement} */ (e.target).value;
+    state.settings = saveSettings({ ...state.settings, colnectAutoFillMode: mode });
+    showToast(
+      state.settings.colnectAutoFillMode === 'overwrite'
+        ? 'Colnect adatátvétel: meglévő mezők felülírásával.'
+        : 'Colnect adatátvétel: csak az üres mezők kitöltésével.'
+    );
+  });
+  $('setting-colnect-country')?.addEventListener('change', (e) => {
+    const input = /** @type {HTMLInputElement} */ (e.target);
+    state.settings = saveSettings({ ...state.settings, colnectDefaultCountry: input.value });
+    input.value = state.settings.colnectDefaultCountry;
+    showToast(
+      state.settings.colnectDefaultCountry
+        ? `Alapértelmezett Colnect ország: ${state.settings.colnectDefaultCountry}`
+        : 'Alapértelmezett Colnect országszűrő törölve.'
+    );
+  });
+  $('setting-colnect-page-size')?.addEventListener('change', (e) => {
+    const pageSize = Number(/** @type {HTMLSelectElement} */ (e.target).value);
+    state.settings = saveSettings({ ...state.settings, colnectPageSize: pageSize });
+    showToast(`Colnect találatok száma oldalanként: ${state.settings.colnectPageSize}`);
+  });
+  $('colnect-test-btn')?.addEventListener('click', () => refreshColnectServerStatus({ probe: true }));
+
   // PWA Install & Update events
   $('top-install-btn').addEventListener('click', triggerPwaInstall);
   $('settings-install-btn').addEventListener('click', triggerPwaInstall);
@@ -3741,6 +4258,8 @@ function bindEvents() {
         closeDuplicateModal({ action: 'edit-back' }, true);
       } else if (topFrame.modalId === 'image-duplicate-modal') {
         closeImageDuplicateModal({ action: 'dismiss' }, true);
+      } else if (topFrame.modalId === 'colnect-identify-modal') {
+        closeColnectIdentifyModal(true);
       } else if (topFrame.modalId === 'ios-modal') {
         closeInstallGuideModal();
       } else if (topFrame.modalId === 'detail-modal') {

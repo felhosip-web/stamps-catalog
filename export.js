@@ -31,7 +31,9 @@ const CSV_HEADERS = [
   'becsültÉrték',
   'megjegyzés',
   'létrehozva',
-  'módosítva'
+  'módosítva',
+  'wnsSzám',
+  'colnectSzám'
 ];
 
 const FORMULA_TRIGGER_PATTERN = /^[\s\u0000-\u001F\u007F-\u009F\u200B-\u200D\u2060\uFEFF]*[=+\-@\t\r]/;
@@ -82,7 +84,9 @@ export function buildCsvContent(stamps) {
         escapeCsvCell(s.becsultErtek === null || s.becsultErtek === undefined ? '' : s.becsultErtek),
         escapeCsvCell(s.megjegyzes),
         escapeCsvCell(s.letrehozva),
-        escapeCsvCell(s.modositva)
+        escapeCsvCell(s.modositva),
+        escapeCsvCell(s.wnsSzam),
+        escapeCsvCell(s.colnectSzam)
       ].join(';')
     );
   }
@@ -651,7 +655,15 @@ const HEADER_TO_FIELD = Object.freeze(
     ertek: 'becsultErtek',
     megjegyzes: 'megjegyzes',
     letrehozva: 'letrehozva',
-    modositva: 'modositva'
+    modositva: 'modositva',
+    wnsszam: 'wnsSzam',
+    wns: 'wnsSzam',
+    wnsnumber: 'wnsSzam',
+    wnsid: 'wnsSzam',
+    colnectszam: 'colnectSzam',
+    colnect: 'colnectSzam',
+    colnectid: 'colnectSzam',
+    colnectnumber: 'colnectSzam'
   })
 );
 

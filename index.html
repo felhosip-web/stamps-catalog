@@ -125,7 +125,7 @@
                 type="search"
                 id="search-input"
                 class="input search-input"
-                placeholder="Keresés névre, sorozatra, katalógusra, ID-ra…"
+                placeholder="Keresés névre, sorozatra, katalógusra, WNS/Colnect-re, ID-ra…"
                 autocomplete="off"
               />
               <button type="button" id="search-clear-btn" class="icon-clear-btn" aria-label="Keresés törlése" hidden>
@@ -276,7 +276,12 @@
             </div>
 
             <div class="form-card">
-              <h2 class="card-heading">Bélyeg adatai</h2>
+              <div class="card-heading-row form-data-heading-row">
+                <h2 class="card-heading">Bélyeg adatai</h2>
+                <button type="button" id="form-colnect-identify-btn" class="btn btn-secondary btn-compact">
+                  Azonosítás Colnect-tel
+                </button>
+              </div>
               <div class="form-grid">
                 <div class="form-field form-field-full">
                   <label for="field-megnevezes" class="field-label">Megnevezés *</label>
@@ -365,6 +370,28 @@
                     placeholder="pl. 004281"
                   />
                   <p id="error-field-blokkSorszam" class="field-error" hidden></p>
+                </div>
+
+                <div class="form-field">
+                  <label for="field-wnsSzam" class="field-label">WNS szám</label>
+                  <input
+                    type="text"
+                    id="field-wnsSzam"
+                    class="input"
+                    placeholder="pl. HU001.12"
+                  />
+                  <p id="error-field-wnsSzam" class="field-error" hidden></p>
+                </div>
+
+                <div class="form-field">
+                  <label for="field-colnectSzam" class="field-label">Colnect szám</label>
+                  <input
+                    type="text"
+                    id="field-colnectSzam"
+                    class="input tabular"
+                    placeholder="pl. 123456 vagy colnect.com link"
+                  />
+                  <p id="error-field-colnectSzam" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -539,6 +566,67 @@
               </article>
             </div>
 
+            <article class="settings-card settings-colnect-card" aria-labelledby="heading-colnect-settings">
+              <div class="card-heading-row">
+                <h2 id="heading-colnect-settings" class="card-heading">Colnect API azonosítás</h2>
+                <button type="button" id="colnect-test-btn" class="btn btn-secondary btn-compact">
+                  Kapcsolat tesztelése
+                </button>
+              </div>
+              <p class="helper-text">
+                Bélyegek gyors azonosítása a Colnect adatbázisa alapján, egykattintásos adatátvétellel (megnevezés, év, sorozat, katalógusszám, WNS és Colnect szám). A szerveroldali <code class="inline-code">COLNECT_API_KEY</code> kulcs kizárólag a környezeti változókban tárolható.
+              </p>
+              <label class="toggle-row">
+                <input type="checkbox" id="setting-colnect-enabled" />
+                <span>Colnect azonosítás megjelenítése a bélyeg űrlapon</span>
+              </label>
+              <label class="toggle-row">
+                <input type="checkbox" id="setting-colnect-include-notes" />
+                <span>Ország, névérték és leírás átvétele a Megjegyzés mezőbe</span>
+              </label>
+              <div class="colnect-setting-grid">
+                <div class="form-field">
+                  <label for="setting-colnect-lang" class="field-label">Katalógus nyelve</label>
+                  <select id="setting-colnect-lang" class="select">
+                    <option value="hu">Magyar (hu)</option>
+                    <option value="en">Angol (en)</option>
+                    <option value="de">Német (de)</option>
+                    <option value="fr">Francia (fr)</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="setting-colnect-autofill" class="field-label">Adatok átvétele az űrlapra</label>
+                  <select id="setting-colnect-autofill" class="select">
+                    <option value="empty-only">Csak az üres mezők kitöltése</option>
+                    <option value="overwrite">Meglévő mezők felülírása is</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="setting-colnect-country" class="field-label">Alapértelmezett ország szűrő</label>
+                  <input
+                    type="text"
+                    id="setting-colnect-country"
+                    class="input"
+                    maxlength="80"
+                    placeholder="pl. Magyarország (üres = mind)"
+                    autocomplete="off"
+                  />
+                </div>
+                <div class="form-field">
+                  <label for="setting-colnect-page-size" class="field-label">Találatok száma oldalanként</label>
+                  <select id="setting-colnect-page-size" class="select">
+                    <option value="10">10 találat</option>
+                    <option value="20">20 találat</option>
+                    <option value="30">30 találat</option>
+                    <option value="50">50 találat</option>
+                  </select>
+                </div>
+              </div>
+              <p id="colnect-server-status" class="colnect-status-banner" aria-live="polite">
+                Szerver állapotának ellenőrzése…
+              </p>
+            </article>
+
             <article class="settings-card">
               <h2 class="card-heading">Alkalmazás és tárhely</h2>
               <p class="status-line">
@@ -707,6 +795,86 @@
         <p id="install-guide-note" class="muted-text install-guide-note" hidden></p>
         <div class="dialog-actions">
           <button type="button" id="ios-close-btn" class="btn btn-primary">Értem</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Colnect Stamp Identification Modal -->
+    <div
+      id="colnect-identify-modal"
+      class="modal-backdrop modal-center"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="colnect-identify-title"
+      hidden
+    >
+      <div class="dialog-card colnect-dialog-card">
+        <div class="modal-header colnect-modal-header">
+          <div>
+            <h2 id="colnect-identify-title" class="dialog-title">Bélyeg azonosítása (Colnect)</h2>
+            <p class="muted-text colnect-modal-subtitle">
+              Keress megnevezés, ország, év, katalógusszám, WNS vagy Colnect azonosító alapján.
+            </p>
+          </div>
+          <button type="button" id="colnect-close-btn" class="icon-close-btn" aria-label="Bezárás">×</button>
+        </div>
+
+        <form id="colnect-search-form" class="colnect-search-form" novalidate>
+          <div class="colnect-search-grid">
+            <div class="form-field">
+              <label for="colnect-query-input" class="field-label">Keresőkifejezés / név</label>
+              <input
+                type="search"
+                id="colnect-query-input"
+                class="input"
+                placeholder="pl. Kossuth 1952"
+                autocomplete="off"
+              />
+            </div>
+            <div class="form-field">
+              <label for="colnect-country-input" class="field-label">Ország</label>
+              <input
+                type="text"
+                id="colnect-country-input"
+                class="input"
+                maxlength="100"
+                placeholder="pl. Magyarország"
+                autocomplete="off"
+              />
+            </div>
+            <div class="form-field">
+              <label for="colnect-year-input" class="field-label">Év</label>
+              <input
+                type="text"
+                id="colnect-year-input"
+                class="input tabular"
+                inputmode="numeric"
+                placeholder="pl. 1952"
+              />
+            </div>
+            <div class="form-field">
+              <label for="colnect-code-input" class="field-label">Kat. / WNS / Colnect ID</label>
+              <input
+                type="text"
+                id="colnect-code-input"
+                class="input"
+                placeholder="pl. HU001.12 vagy 123456"
+              />
+            </div>
+          </div>
+          <div class="colnect-search-actions">
+            <button type="submit" id="colnect-search-submit-btn" class="btn btn-primary">
+              Keresés a Colnect-en
+            </button>
+          </div>
+        </form>
+
+        <div id="colnect-modal-status" class="colnect-status-banner" aria-live="polite" hidden></div>
+        <div id="colnect-results-list" class="colnect-results-list"></div>
+        <div id="colnect-pagination-bar" class="colnect-pagination-bar" hidden>
+          <button type="button" id="colnect-load-more-btn" class="btn btn-secondary">
+            További találatok betöltése
+          </button>
         </div>
       </div>
     </div>

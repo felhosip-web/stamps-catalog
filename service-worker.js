@@ -120,6 +120,9 @@ self.addEventListener('fetch', (event) => {
 
   if (!isSameOrigin && !isFontCdnAsset) return;
 
+  // Never intercept or cache backend API proxy requests
+  if (isSameOrigin && url.pathname.startsWith('/api/')) return;
+
   // Manifest and version metadata: network-first so updates reflect promptly while staying offline-capable
   if (isSameOrigin && (url.pathname.endsWith('/manifest.json') || url.pathname.endsWith('/version.js'))) {
     event.respondWith(
