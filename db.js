@@ -1,9 +1,13 @@
+import { assessStampDuplicate, prepareDuplicateCandidate } from './stamp-validation.js';
+import { assessImageSimilarity } from './image-similarity.js';
+
 const DB_NAME = 'BelyegtarDB';
 const DB_VERSION = 3;
 const STAMPS_STORE = 'stamps';
 const IMAGES_STORE = 'images';
 const META_STORE = 'meta';
 const META_SEQUENCE_KEY = 'sequence';
+const META_IMAGE_HASHES_KEY = 'imageHashes';
 
 const SETTINGS_KEY = 'belyegtar_settings_v1';
 const META_KEY = 'belyegtar_meta_v1';
@@ -710,6 +714,35 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
       }
     };
 
+    const extractImageHashFields = (hashes) => {
+      if (!hashes || typeof hashes !== 'object') return {};
+      return {
+        sha256: String(hashes.sha256 || ''),
+        rawSha256: String(hashes.rawSha256 || hashes.sha256 || ''),
+        dhash: String(hashes.dhash || ''),
+        ahash: String(hashes.ahash || ''),
+        colorSig: String(hashes.colorSig || ''),
+        isFlat: Boolean(hashes.isFlat),
+        width: Number(hashes.width) || 0,
+        height: Number(hashes.height) || 0
+      };
+    };
+
+    const buildImageHashIndexEntry = (imgRec) => ({
+      id: String(imgRec.id),
+      stampUuid: String(imgRec.stampUuid || ''),
+      stampId: String(imgRec.stampId || ''),
+      side: imgRec.side === 'back' ? 'back' : 'front',
+      sha256: String(imgRec.sha256 || ''),
+      rawSha256: String(imgRec.rawSha256 || imgRec.sha256 || ''),
+      dhash: String(imgRec.dhash || ''),
+      ahash: String(imgRec.ahash || ''),
+      colorSig: String(imgRec.colorSig || ''),
+      isFlat: Boolean(imgRec.isFlat),
+      width: Number(imgRec.width) || 0,
+      height: Number(imgRec.height) || 0
+    });
+
     const persistRecordAndImages = (finalId, finalUuid, existingCreated) => {
       savedRecord = {
         id: finalId,
@@ -733,47 +766,110 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
 
       stampsStore.put(savedRecord);
 
+      let imageHashesMutated = false;
+
       if (imageChanges.frontAction === 'set' && imageChanges.frontBlob) {
-        imagesStore.put({
+        const frontRec = {
           id: `${finalUuid}_front`,
           stampUuid: finalUuid,
           stampId: finalId,
           side: 'front',
           blob: imageChanges.frontBlob,
           mimeType: imageChanges.frontBlob.type || 'image/jpeg',
+          ...extractImageHashFields(imageChanges.frontHashes),
           updatedAt: nowIso
-        });
+        };
+        imagesStore.put(frontRec);
+        if (metaStore) {
+          imageHashesEntries[frontRec.id] = buildImageHashIndexEntry(frontRec);
+          imageHashesMutated = true;
+        }
       } else if (imageChanges.frontAction === 'delete') {
         imagesStore.delete(`${finalUuid}_front`);
+        if (metaStore) {
+          delete imageHashesEntries[`${finalUuid}_front`];
+          delete imageHashesEntries[`${finalId}_front`];
+          imageHashesMutated = true;
+        }
       }
 
       if (imageChanges.backAction === 'set' && imageChanges.backBlob) {
-        imagesStore.put({
+        const backRec = {
           id: `${finalUuid}_back`,
           stampUuid: finalUuid,
           stampId: finalId,
           side: 'back',
           blob: imageChanges.backBlob,
           mimeType: imageChanges.backBlob.type || 'image/jpeg',
+          ...extractImageHashFields(imageChanges.backHashes),
           updatedAt: nowIso
-        });
+        };
+        imagesStore.put(backRec);
+        if (metaStore) {
+          imageHashesEntries[backRec.id] = buildImageHashIndexEntry(backRec);
+          imageHashesMutated = true;
+        }
       } else if (imageChanges.backAction === 'delete') {
         imagesStore.delete(`${finalUuid}_back`);
+        if (metaStore) {
+          delete imageHashesEntries[`${finalUuid}_back`];
+          delete imageHashesEntries[`${finalId}_back`];
+          imageHashesMutated = true;
+        }
+      }
+
+      if (metaStore && imageHashesMutated) {
+        metaStore.put({
+          key: META_IMAGE_HASHES_KEY,
+          entries: imageHashesEntries,
+          updatedAt: nowIso
+        });
       }
     };
+
+    const needsHashIndex =
+      Boolean(metaStore) &&
+      ((imageChanges.frontAction && imageChanges.frontAction !== 'keep') ||
+        (imageChanges.backAction && imageChanges.backAction !== 'keep'));
+    const imageHashesReq = needsHashIndex && metaStore ? metaStore.get(META_IMAGE_HASHES_KEY) : null;
+    /** @type {Record<string, any>} */
+    let imageHashesEntries = {};
+    let imageHashesReady = !imageHashesReq;
+
+    if (imageHashesReq) {
+      imageHashesReq.onsuccess = () => {
+        const existingHashesRec = imageHashesReq.result;
+        imageHashesEntries =
+          existingHashesRec && existingHashesRec.entries && typeof existingHashesRec.entries === 'object'
+            ? { ...existingHashesRec.entries }
+            : {};
+        imageHashesReady = true;
+        if (isNew) tryCommitNew();
+        else tryCommitUpdate();
+      };
+      imageHashesReq.onerror = () => {
+        imageHashesEntries = {};
+        imageHashesReady = true;
+        if (isNew) tryCommitNew();
+        else tryCommitUpdate();
+      };
+    }
 
     const metaReq = metaStore ? metaStore.get(META_SEQUENCE_KEY) : null;
     let metaExistingRec = null;
     let metaSeq = 0;
     let metaReady = !metaReq;
 
+    let tryCommitNew = () => {};
+    let tryCommitUpdate = () => {};
+
     if (isNew) {
       const keysReq = stampsStore.getAllKeys();
       let keys = null;
       let keysReady = false;
 
-      const tryCommitNew = () => {
-        if (!keysReady || !metaReady) return;
+      tryCommitNew = () => {
+        if (!keysReady || !metaReady || !imageHashesReady) return;
         try {
           const existingKeys = new Set(keys || []);
           let maxNum = metaSeq;
@@ -824,8 +920,8 @@ export async function saveStampWithImages(stampData, imageChanges = {}) {
       let existing = undefined;
       let existingReady = false;
 
-      const tryCommitUpdate = () => {
-        if (!existingReady || !metaReady) return;
+      tryCommitUpdate = () => {
+        if (!existingReady || !metaReady || !imageHashesReady) return;
         try {
           usedSeq = Math.max(metaSeq, parseIdSequence(stampData.id));
           if (metaStore && (!metaExistingRec || metaSeq < usedSeq)) {
@@ -920,7 +1016,57 @@ export async function deleteStampWithImages(stampId, stampUuid = null) {
       };
     }
 
+    let resolvedUuidForHashes = stampUuid || null;
+    let uuidResolvedForHashes = Boolean(stampUuid);
+    let deleteHashesRec = null;
+    let deleteHashesReady = !metaStore;
+
+    const pruneDeletedImageHashes = () => {
+      if (!metaStore || !uuidResolvedForHashes || !deleteHashesReady) return;
+      if (!deleteHashesRec || !deleteHashesRec.entries || typeof deleteHashesRec.entries !== 'object') return;
+      const nextEntries = { ...deleteHashesRec.entries };
+      let changed = false;
+      for (const [k, v] of Object.entries(nextEntries)) {
+        if (
+          k === `${stampId}_front` ||
+          k === `${stampId}_back` ||
+          (resolvedUuidForHashes &&
+            (k === `${resolvedUuidForHashes}_front` || k === `${resolvedUuidForHashes}_back`)) ||
+          (v &&
+            ((v.stampId && v.stampId === stampId) ||
+              (resolvedUuidForHashes && v.stampUuid === resolvedUuidForHashes)))
+        ) {
+          delete nextEntries[k];
+          changed = true;
+        }
+      }
+      if (changed) {
+        metaStore.put({
+          key: META_IMAGE_HASHES_KEY,
+          entries: nextEntries,
+          updatedAt: new Date().toISOString()
+        });
+      }
+    };
+
+    if (metaStore) {
+      const hashesMetaReq = metaStore.get(META_IMAGE_HASHES_KEY);
+      hashesMetaReq.onsuccess = () => {
+        deleteHashesRec = hashesMetaReq.result || null;
+        deleteHashesReady = true;
+        pruneDeletedImageHashes();
+      };
+      hashesMetaReq.onerror = () => {
+        deleteHashesRec = null;
+        deleteHashesReady = true;
+      };
+    }
+
     const performDelete = (resolvedUuid) => {
+      resolvedUuidForHashes = resolvedUuid;
+      uuidResolvedForHashes = true;
+      pruneDeletedImageHashes();
+
       stampsStore.delete(stampId);
 
       if (resolvedUuid && imagesStore.indexNames.contains('stampUuid')) {
@@ -991,6 +1137,581 @@ export async function getStampById(id) {
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => reject(req.error);
   });
+}
+
+/**
+ * Streams through the stamps store via an IndexedDB cursor without calling getAll()
+ * and returns top exact/similar duplicate candidates for the given stamp payload.
+ * @param {Record<string, any>} candidate
+ * @param {{ excludeId?: string | null, maxResults?: number }} [options]
+ * @returns {Promise<{
+ *   totalMatches: number,
+ *   exactCount: number,
+ *   similarCount: number,
+ *   hasExactMatch: boolean,
+ *   matches: Array<{
+ *     stamp: Record<string, any>,
+ *     matchKind: 'exact' | 'similar',
+ *     score: number,
+ *     reasons: string[]
+ *   }>
+ * }>}
+ */
+export async function findPotentialDuplicateStamps(
+  candidate,
+  { excludeId = null, maxResults = 8 } = {}
+) {
+  const safeMax = Math.max(1, Math.min(25, Math.floor(maxResults || 8)));
+  const effectiveExcludeId = excludeId ? String(excludeId).trim() : candidate?.id ? String(candidate.id).trim() : '';
+  const preparedCandidate = prepareDuplicateCandidate({
+    ...candidate,
+    id: effectiveExcludeId
+  });
+
+  if (
+    !preparedCandidate.nameFold &&
+    !preparedCandidate.catalogKey &&
+    !preparedCandidate.blockKey
+  ) {
+    return {
+      totalMatches: 0,
+      exactCount: 0,
+      similarCount: 0,
+      hasExactMatch: false,
+      matches: []
+    };
+  }
+
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE], 'readonly');
+    const store = tx.objectStore(STAMPS_STORE);
+    const req = store.openCursor();
+
+    /** @type {Array<{ stamp: Record<string, any>, matchKind: 'exact' | 'similar', score: number, reasons: string[] }>} */
+    const matches = [];
+    let totalMatches = 0;
+    let exactCount = 0;
+    let similarCount = 0;
+
+    const compareMatches = (a, b) => {
+      const rankDiff = (b.matchKind === 'exact' ? 1 : 0) - (a.matchKind === 'exact' ? 1 : 0);
+      if (rankDiff !== 0) return rankDiff;
+      if (b.score !== a.score) return b.score - a.score;
+      return parseIdSequence(a.stamp.id) - parseIdSequence(b.stamp.id);
+    };
+
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        matches.sort(compareMatches);
+        resolve({
+          totalMatches,
+          exactCount,
+          similarCount,
+          hasExactMatch: exactCount > 0,
+          matches: matches.slice(0, safeMax)
+        });
+        return;
+      }
+
+      const record = cursor.value;
+      if (record && (!effectiveExcludeId || record.id !== effectiveExcludeId)) {
+        const assessment = assessStampDuplicate(preparedCandidate, record);
+        if (assessment) {
+          totalMatches += 1;
+          if (assessment.matchKind === 'exact') {
+            exactCount += 1;
+          } else {
+            similarCount += 1;
+          }
+
+          const entry = {
+            stamp: {
+              id: record.id,
+              uuid: record.uuid,
+              ev: record.ev || '',
+              megnevezes: record.megnevezes || '',
+              sorozatNeve: record.sorozatNeve || '',
+              tipus: record.tipus || '',
+              allapot: record.allapot || '',
+              db: record.db || 1,
+              katalogusszam: record.katalogusszam || '',
+              blokkSorszam: record.blokkSorszam || '',
+              hely: record.hely || '',
+              becsultErtek: record.becsultErtek ?? null,
+              megjegyzes: record.megjegyzes || '',
+              letrehozva: record.letrehozva || '',
+              modositva: record.modositva || ''
+            },
+            matchKind: assessment.matchKind,
+            score: assessment.score,
+            reasons: assessment.reasons
+          };
+
+          matches.push(entry);
+          if (matches.length > safeMax * 2) {
+            matches.sort(compareMatches);
+            matches.length = safeMax;
+          }
+        }
+      }
+
+      cursor.continue();
+    };
+
+    req.onerror = () =>
+      reject(req.error || new Error('Nem sikerült ellenőrizni a duplikátumokat.'));
+    tx.onabort = () =>
+      reject(tx.error || new Error('A duplikátum-ellenőrzési tranzakció megszakadt.'));
+  });
+}
+
+/**
+ * Updates stored hash fields on existing image records and syncs META_IMAGE_HASHES_KEY atomically.
+ * @param {Array<{
+ *   id: string,
+ *   sha256?: string,
+ *   rawSha256?: string,
+ *   dhash?: string,
+ *   ahash?: string,
+ *   colorSig?: string,
+ *   isFlat?: boolean,
+ *   width?: number,
+ *   height?: number
+ * }>} updates
+ */
+export async function updateStoredImageHashes(updates) {
+  if (!Array.isArray(updates) || updates.length === 0) return 0;
+  const db = await openDB();
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
+
+  return new Promise((resolve, reject) => {
+    const storeNames = hasMetaStore ? [IMAGES_STORE, META_STORE] : [IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readwrite');
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+    const metaStore = hasMetaStore ? tx.objectStore(META_STORE) : null;
+
+    let updatedCount = 0;
+    /** @type {Record<string, any>} */
+    let entries = {};
+    let metaDone = !metaStore;
+    let rowsDone = false;
+    /** @type {Array<{ id: string, record: any, patch: any }>} */
+    const loadedRows = [];
+
+    const tryApply = () => {
+      if (!metaDone || !rowsDone) return;
+      const nowIso = new Date().toISOString();
+      for (const item of loadedRows) {
+        const merged = {
+          ...item.record,
+          sha256: String(item.patch.sha256 || item.record.sha256 || ''),
+          rawSha256: String(item.patch.rawSha256 || item.record.rawSha256 || item.patch.sha256 || ''),
+          dhash: String(item.patch.dhash || item.record.dhash || ''),
+          ahash: String(item.patch.ahash || item.record.ahash || ''),
+          colorSig: String(item.patch.colorSig || item.record.colorSig || ''),
+          isFlat: Boolean(item.patch.isFlat),
+          width: Number(item.patch.width) || Number(item.record.width) || 0,
+          height: Number(item.patch.height) || Number(item.record.height) || 0
+        };
+        imagesStore.put(merged);
+        entries[merged.id] = {
+          id: String(merged.id),
+          stampUuid: String(merged.stampUuid || ''),
+          stampId: String(merged.stampId || ''),
+          side: merged.side === 'back' || String(merged.id).endsWith('_back') ? 'back' : 'front',
+          sha256: merged.sha256,
+          rawSha256: merged.rawSha256,
+          dhash: merged.dhash,
+          ahash: merged.ahash,
+          colorSig: merged.colorSig,
+          isFlat: merged.isFlat,
+          width: merged.width,
+          height: merged.height
+        };
+        updatedCount += 1;
+      }
+
+      if (metaStore && updatedCount > 0) {
+        metaStore.put({
+          key: META_IMAGE_HASHES_KEY,
+          entries,
+          updatedAt: nowIso
+        });
+      }
+    };
+
+    if (metaStore) {
+      const metaReq = metaStore.get(META_IMAGE_HASHES_KEY);
+      metaReq.onsuccess = () => {
+        const res = metaReq.result;
+        entries = res && res.entries && typeof res.entries === 'object' ? { ...res.entries } : {};
+        metaDone = true;
+        tryApply();
+      };
+      metaReq.onerror = () => {
+        entries = {};
+        metaDone = true;
+        tryApply();
+      };
+    }
+
+    let pendingRows = updates.length;
+    for (const patch of updates) {
+      if (!patch || !patch.id) {
+        pendingRows -= 1;
+        if (pendingRows === 0) {
+          rowsDone = true;
+          tryApply();
+        }
+        continue;
+      }
+      const req = imagesStore.get(patch.id);
+      req.onsuccess = () => {
+        if (req.result) {
+          loadedRows.push({ id: patch.id, record: req.result, patch });
+        }
+        pendingRows -= 1;
+        if (pendingRows === 0) {
+          rowsDone = true;
+          tryApply();
+        }
+      };
+      req.onerror = () => {
+        pendingRows -= 1;
+        if (pendingRows === 0) {
+          rowsDone = true;
+          tryApply();
+        }
+      };
+    }
+
+    tx.oncomplete = () => resolve(updatedCount);
+    tx.onerror = () => reject(tx.error || new Error('Nem sikerült menteni a kép-ujjlenyomatokat.'));
+    tx.onabort = () => reject(tx.error || new Error('A kép-ujjlenyomat mentése megszakadt.'));
+  });
+}
+
+/**
+ * Computes and stores missing SHA-256 and perceptual hashes for legacy or newly imported images in small batches.
+ * @param {(blob: Blob) => Promise<{ sha256: string, rawSha256: string, dhash: string, ahash: string, colorSig: string, isFlat: boolean, width: number, height: number }>} computeFingerprintsFn
+ * @param {{ batchSize?: number }} [options]
+ * @returns {Promise<number>}
+ */
+export async function backfillMissingImageHashes(computeFingerprintsFn, { batchSize = 15 } = {}) {
+  if (typeof computeFingerprintsFn !== 'function') return 0;
+  const db = await openDB();
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
+
+  const { keys, entries } = await new Promise((resolve, reject) => {
+    const storeNames = hasMetaStore ? [IMAGES_STORE, META_STORE] : [IMAGES_STORE];
+    const tx = db.transaction(storeNames, 'readonly');
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+    const metaStore = hasMetaStore ? tx.objectStore(META_STORE) : null;
+
+    /** @type {string[]} */
+    let allKeys = [];
+    /** @type {Record<string, any>} */
+    let hashEntries = {};
+    let keysDone = false;
+    let metaDone = !metaStore;
+
+    const finish = () => {
+      if (keysDone && metaDone) resolve({ keys: allKeys, entries: hashEntries });
+    };
+
+    const keysReq = imagesStore.getAllKeys();
+    keysReq.onsuccess = () => {
+      allKeys = (keysReq.result || []).map((k) => String(k));
+      keysDone = true;
+      finish();
+    };
+    keysReq.onerror = () => reject(keysReq.error || new Error('Nem sikerült lekérni a képkulcsokat.'));
+
+    if (metaStore) {
+      const metaReq = metaStore.get(META_IMAGE_HASHES_KEY);
+      metaReq.onsuccess = () => {
+        const res = metaReq.result;
+        hashEntries = res && res.entries && typeof res.entries === 'object' ? res.entries : {};
+        metaDone = true;
+        finish();
+      };
+      metaReq.onerror = () => {
+        hashEntries = {};
+        metaDone = true;
+        finish();
+      };
+    }
+  });
+
+  const missingKeys = keys.filter((k) => {
+    const entry = entries[k];
+    return !entry || !entry.sha256 || !entry.dhash;
+  });
+
+  if (missingKeys.length === 0) return 0;
+
+  let processed = 0;
+  const safeBatch = Math.max(1, Math.min(50, Math.floor(batchSize || 15)));
+  for (let i = 0; i < missingKeys.length; i += safeBatch) {
+    const chunkKeys = missingKeys.slice(i, i + safeBatch);
+    const rows = await new Promise((resolve) => {
+      const tx = db.transaction([IMAGES_STORE], 'readonly');
+      const store = tx.objectStore(IMAGES_STORE);
+      /** @type {any[]} */
+      const out = [];
+      let pending = chunkKeys.length;
+      for (const key of chunkKeys) {
+        const req = store.get(key);
+        req.onsuccess = () => {
+          if (req.result && req.result.blob) out.push(req.result);
+          pending -= 1;
+          if (pending === 0) resolve(out);
+        };
+        req.onerror = () => {
+          pending -= 1;
+          if (pending === 0) resolve(out);
+        };
+      }
+    });
+
+    const updates = [];
+    for (const row of rows) {
+      try {
+        const fp = await computeFingerprintsFn(row.blob);
+        if (fp && (fp.sha256 || fp.dhash)) {
+          updates.push({
+            id: row.id,
+            ...fp
+          });
+        }
+      } catch {
+        // Ignore corrupt single image during backfill
+      }
+    }
+
+    if (updates.length > 0) {
+      processed += await updateStoredImageHashes(updates);
+    }
+  }
+
+  return processed;
+}
+
+/**
+ * Searches stored stamp image fingerprints (from META_IMAGE_HASHES_KEY, with cursor fallback)
+ * for exact SHA-256 identity or perceptual visual similarity, hydrating only top matching
+ * stamps & image Blobs for comparison UI.
+ * @param {Record<string, any>} candidateFp
+ * @param {{ excludeStampId?: string | null, excludeImageId?: string | null, maxResults?: number }} [options]
+ * @returns {Promise<{
+ *   totalMatches: number,
+ *   exactCount: number,
+ *   similarCount: number,
+ *   hasExactMatch: boolean,
+ *   matches: Array<{
+ *     imageId: string,
+ *     stampId: string,
+ *     stampUuid: string,
+ *     side: 'front' | 'back',
+ *     hashes: { sha256: string, rawSha256: string, dhash: string, ahash: string, colorSig: string, width: number, height: number },
+ *     blob: Blob | null,
+ *     stamp: Record<string, any> | null,
+ *     matchKind: 'exact' | 'similar',
+ *     similarity: number,
+ *     dDistance: number,
+ *     aDistance: number,
+ *     reasons: string[]
+ *   }>
+ * }>}
+ */
+export async function findPotentialDuplicateImages(
+  candidateFp,
+  { excludeStampId = null, excludeImageId = null, maxResults = 6 } = {}
+) {
+  if (!candidateFp || (!candidateFp.sha256 && !candidateFp.rawSha256 && !candidateFp.dhash)) {
+    return {
+      totalMatches: 0,
+      exactCount: 0,
+      similarCount: 0,
+      hasExactMatch: false,
+      matches: []
+    };
+  }
+
+  const safeMax = Math.max(1, Math.min(20, Math.floor(maxResults || 6)));
+  const cleanExcludeStampId = excludeStampId ? String(excludeStampId).trim() : '';
+  const cleanExcludeImageId = excludeImageId ? String(excludeImageId).trim() : '';
+  const db = await openDB();
+  const hasMetaStore = db.objectStoreNames.contains(META_STORE);
+
+  /** @type {Array<Record<string, any>>} */
+  let candidateIndexEntries = [];
+
+  if (hasMetaStore) {
+    const metaRec = await new Promise((resolve) => {
+      const tx = db.transaction([META_STORE], 'readonly');
+      const req = tx.objectStore(META_STORE).get(META_IMAGE_HASHES_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+    if (metaRec && metaRec.entries && typeof metaRec.entries === 'object') {
+      candidateIndexEntries = Object.values(metaRec.entries);
+    }
+  }
+
+  // Fallback cursor scan if hash index hasn't been created yet
+  if (candidateIndexEntries.length === 0) {
+    candidateIndexEntries = await new Promise((resolve) => {
+      const tx = db.transaction([IMAGES_STORE], 'readonly');
+      const store = tx.objectStore(IMAGES_STORE);
+      if (typeof store.openCursor !== 'function') {
+        resolve([]);
+        return;
+      }
+      /** @type {Array<Record<string, any>>} */
+      const scanned = [];
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(scanned);
+          return;
+        }
+        const row = cursor.value;
+        if (row && (row.sha256 || row.dhash)) {
+          scanned.push({
+            id: row.id,
+            stampUuid: row.stampUuid || '',
+            stampId: row.stampId || '',
+            side: row.side === 'back' || String(row.id).endsWith('_back') ? 'back' : 'front',
+            sha256: row.sha256 || '',
+            rawSha256: row.rawSha256 || row.sha256 || '',
+            dhash: row.dhash || '',
+            ahash: row.ahash || '',
+            colorSig: row.colorSig || '',
+            isFlat: Boolean(row.isFlat),
+            width: Number(row.width) || 0,
+            height: Number(row.height) || 0
+          });
+        }
+        cursor.continue();
+      };
+      req.onerror = () => resolve(scanned);
+    });
+  }
+
+  /** @type {Array<{ entry: Record<string, any>, assessment: NonNullable<ReturnType<typeof assessImageSimilarity>> }>} */
+  const rawMatches = [];
+  let exactCount = 0;
+  let similarCount = 0;
+
+  for (const entry of candidateIndexEntries) {
+    if (!entry || !entry.id) continue;
+    if (cleanExcludeImageId && entry.id === cleanExcludeImageId) continue;
+    if (cleanExcludeStampId && entry.stampId === cleanExcludeStampId) continue;
+
+    const assessment = assessImageSimilarity(candidateFp, entry);
+    if (!assessment) continue;
+
+    if (assessment.matchKind === 'exact') exactCount += 1;
+    else similarCount += 1;
+
+    rawMatches.push({ entry, assessment });
+  }
+
+  if (rawMatches.length === 0) {
+    return {
+      totalMatches: 0,
+      exactCount: 0,
+      similarCount: 0,
+      hasExactMatch: false,
+      matches: []
+    };
+  }
+
+  rawMatches.sort((a, b) => {
+    const kindDiff = (b.assessment.matchKind === 'exact' ? 1 : 0) - (a.assessment.matchKind === 'exact' ? 1 : 0);
+    if (kindDiff !== 0) return kindDiff;
+    if (b.assessment.similarity !== a.assessment.similarity) {
+      return b.assessment.similarity - a.assessment.similarity;
+    }
+    return parseIdSequence(a.entry.stampId) - parseIdSequence(b.entry.stampId);
+  });
+
+  const topMatches = rawMatches.slice(0, safeMax);
+
+  const hydrated = await new Promise((resolve) => {
+    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readonly');
+    const stampsStore = tx.objectStore(STAMPS_STORE);
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+    /** @type {Array<any>} */
+    const out = new Array(topMatches.length).fill(null);
+    let pending = topMatches.length * 2;
+
+    const doneOne = () => {
+      pending -= 1;
+      if (pending === 0) {
+        resolve(out.filter(Boolean));
+      }
+    };
+
+    topMatches.forEach((item, idx) => {
+      const entry = item.entry;
+      const base = {
+        imageId: String(entry.id),
+        stampId: String(entry.stampId || ''),
+        stampUuid: String(entry.stampUuid || ''),
+        side: /** @type {'front' | 'back'} */ (entry.side === 'back' ? 'back' : 'front'),
+        hashes: {
+          sha256: String(entry.sha256 || ''),
+          rawSha256: String(entry.rawSha256 || ''),
+          dhash: String(entry.dhash || ''),
+          ahash: String(entry.ahash || ''),
+          colorSig: String(entry.colorSig || ''),
+          width: Number(entry.width) || 0,
+          height: Number(entry.height) || 0
+        },
+        blob: null,
+        stamp: null,
+        matchKind: item.assessment.matchKind,
+        similarity: item.assessment.similarity,
+        dDistance: item.assessment.dDistance,
+        aDistance: item.assessment.aDistance,
+        reasons: item.assessment.reasons
+      };
+      out[idx] = base;
+
+      if (entry.stampId) {
+        const sReq = stampsStore.get(entry.stampId);
+        sReq.onsuccess = () => {
+          base.stamp = sReq.result || null;
+          doneOne();
+        };
+        sReq.onerror = doneOne;
+      } else {
+        doneOne();
+      }
+
+      const iReq = imagesStore.get(entry.id);
+      iReq.onsuccess = () => {
+        if (iReq.result && iReq.result.blob) {
+          base.blob = iReq.result.blob;
+        }
+        doneOne();
+      };
+      iReq.onerror = doneOne;
+    });
+  });
+
+  return {
+    totalMatches: rawMatches.length,
+    exactCount,
+    similarCount,
+    hasExactMatch: exactCount > 0,
+    matches: hydrated
+  };
 }
 
 /**
@@ -2038,15 +2759,17 @@ export async function importBatchInTransaction(items, options = {}) {
           return found;
         };
 
-        const putNormalizedImage = (uuid, id, side, blob, nowIso, fallbackMime) => {
+        const putNormalizedImage = (uuid, id, side, blob, nowIso, fallbackMime, hashes = null) => {
           const targetKey = `${uuid}_${side}`;
           const candidates = findSideCandidates(uuid, id, side);
           for (const old of candidates) {
             if (old.id !== targetKey) {
               imagesStore.delete(old.id);
               unindexImage(old.id);
+              delete importImageHashEntries[old.id];
             }
           }
+          const resolvedHashes = hashes || {};
           const imgRecord = {
             id: targetKey,
             stampUuid: uuid,
@@ -2054,11 +2777,37 @@ export async function importBatchInTransaction(items, options = {}) {
             side,
             blob,
             mimeType: (blob && blob.type) || fallbackMime || 'image/jpeg',
+            sha256: String(resolvedHashes.sha256 || ''),
+            rawSha256: String(resolvedHashes.rawSha256 || resolvedHashes.sha256 || ''),
+            dhash: String(resolvedHashes.dhash || ''),
+            ahash: String(resolvedHashes.ahash || ''),
+            colorSig: String(resolvedHashes.colorSig || ''),
+            isFlat: Boolean(resolvedHashes.isFlat),
+            width: Number(resolvedHashes.width) || 0,
+            height: Number(resolvedHashes.height) || 0,
             updatedAt: nowIso
           };
           unindexImage(targetKey);
           imagesStore.put(imgRecord);
           indexImage(imgRecord);
+          if (imgRecord.sha256 || imgRecord.dhash) {
+            importImageHashEntries[targetKey] = {
+              id: targetKey,
+              stampUuid: uuid,
+              stampId: id,
+              side,
+              sha256: imgRecord.sha256,
+              rawSha256: imgRecord.rawSha256,
+              dhash: imgRecord.dhash,
+              ahash: imgRecord.ahash,
+              colorSig: imgRecord.colorSig,
+              isFlat: imgRecord.isFlat,
+              width: imgRecord.width,
+              height: imgRecord.height
+            };
+          } else {
+            delete importImageHashEntries[targetKey];
+          }
         };
 
         const preserveOrMigrateSide = (uuid, id, side, nowIso) => {
@@ -2071,6 +2820,22 @@ export async function importBatchInTransaction(items, options = {}) {
               imagesStore.put(updated);
               indexImage(updated);
             }
+            if (existingCanonical.sha256 || existingCanonical.dhash) {
+              importImageHashEntries[targetKey] = {
+                id: targetKey,
+                stampUuid: uuid,
+                stampId: id,
+                side,
+                sha256: String(existingCanonical.sha256 || ''),
+                rawSha256: String(existingCanonical.rawSha256 || existingCanonical.sha256 || ''),
+                dhash: String(existingCanonical.dhash || ''),
+                ahash: String(existingCanonical.ahash || ''),
+                colorSig: String(existingCanonical.colorSig || ''),
+                isFlat: Boolean(existingCanonical.isFlat),
+                width: Number(existingCanonical.width) || 0,
+                height: Number(existingCanonical.height) || 0
+              };
+            }
             return;
           }
 
@@ -2078,7 +2843,7 @@ export async function importBatchInTransaction(items, options = {}) {
           if (candidates.length === 0) return;
 
           const source = candidates[0];
-          putNormalizedImage(uuid, id, side, source.blob, source.updatedAt || nowIso, source.mimeType);
+          putNormalizedImage(uuid, id, side, source.blob, source.updatedAt || nowIso, source.mimeType, source);
         };
 
         const nowIso = new Date().toISOString();
@@ -2233,6 +2998,13 @@ export async function importBatchInTransaction(items, options = {}) {
             updatedAt: nowIso
           });
         }
+        if (metaStore) {
+          metaStore.put({
+            key: META_IMAGE_HASHES_KEY,
+            entries: importImageHashEntries,
+            updatedAt: nowIso
+          });
+        }
 
         tx.oncomplete = () => {
           try {
@@ -2263,17 +3035,21 @@ export async function importBatchInTransaction(items, options = {}) {
 
     const existingReq = stampsStore.getAll();
     const metaReq = metaStore ? metaStore.get(META_SEQUENCE_KEY) : null;
+    const importHashesReq = !replaceAll && metaStore ? metaStore.get(META_IMAGE_HASHES_KEY) : null;
     const existingImagesReq = replaceAll ? null : imagesStore.getAll();
 
     let stampsList = null;
     let imagesList = [];
     let metaExistingRec = null;
+    /** @type {Record<string, any>} */
+    let importImageHashEntries = {};
     let stampsDone = false;
     let imagesDone = !existingImagesReq;
     let metaDone = !metaReq;
+    let importHashesDone = !importHashesReq;
 
     const tryStartBatch = () => {
-      if (!stampsDone || !imagesDone || !metaDone) return;
+      if (!stampsDone || !imagesDone || !metaDone || !importHashesDone) return;
       let historicalMaxSeq = metaExistingRec ? normalizeSequenceWatermark(metaExistingRec.maxSeq) : 0;
       for (const s of stampsList || []) {
         const n = parseIdSequence(s && s.id);
@@ -2281,6 +3057,7 @@ export async function importBatchInTransaction(items, options = {}) {
       }
 
       if (replaceAll) {
+        importImageHashEntries = {};
         stampsStore.clear();
         imagesStore.clear();
         processBatch([], [], metaExistingRec, historicalMaxSeq);
@@ -2314,6 +3091,21 @@ export async function importBatchInTransaction(items, options = {}) {
       };
       metaReq.onerror = () =>
         abortWith(metaReq.error || new Error('A sorszám-vízjel olvasása sikertelen.'));
+    }
+
+    if (importHashesReq) {
+      importHashesReq.onsuccess = () => {
+        const res = importHashesReq.result;
+        importImageHashEntries =
+          res && res.entries && typeof res.entries === 'object' ? { ...res.entries } : {};
+        importHashesDone = true;
+        tryStartBatch();
+      };
+      importHashesReq.onerror = () => {
+        importImageHashEntries = {};
+        importHashesDone = true;
+        tryStartBatch();
+      };
     }
 
     tx.onerror = () => reject(customAbortError || tx.error || new Error('Sikertelen importálás.'));

@@ -223,6 +223,7 @@
                     <span id="front-preview-placeholder" class="photo-placeholder">Nincs kép</span>
                     <span class="photo-drop-badge" aria-hidden="true">Engedd el az előlap képét</span>
                   </div>
+                  <div id="front-photo-hash-index" class="photo-hash-index" hidden></div>
                   <div class="photo-buttons">
                     <label class="btn btn-primary photo-trigger-btn">
                       <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -252,6 +253,7 @@
                     <span id="back-preview-placeholder" class="photo-placeholder">Nincs hátoldali kép</span>
                     <span class="photo-drop-badge" aria-hidden="true">Engedd el a hátoldal képét</span>
                   </div>
+                  <div id="back-photo-hash-index" class="photo-hash-index" hidden></div>
                   <div class="photo-buttons">
                     <label class="btn btn-secondary photo-trigger-btn">
                       <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -285,6 +287,7 @@
                     required
                     placeholder="pl. Kossuth Lajos 1 Ft"
                   />
+                  <p id="error-field-megnevezes" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -296,6 +299,7 @@
                     inputmode="numeric"
                     placeholder="pl. 1956"
                   />
+                  <p id="error-field-ev" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -313,6 +317,7 @@
                     />
                     <button type="button" id="db-plus-btn" class="stepper-btn" aria-label="Darabszám növelése">+</button>
                   </div>
+                  <p id="error-field-db" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field form-field-full">
@@ -325,16 +330,19 @@
                     placeholder="pl. Nagy magyarok"
                   />
                   <datalist id="series-datalist"></datalist>
+                  <p id="error-field-sorozatNeve" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
                   <label for="field-tipus" class="field-label">Típus</label>
                   <select id="field-tipus" class="select"></select>
+                  <p id="error-field-tipus" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
                   <label for="field-allapot" class="field-label">Állapot</label>
                   <select id="field-allapot" class="select"></select>
+                  <p id="error-field-allapot" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -345,6 +353,7 @@
                     class="input"
                     placeholder="pl. Mi 1420 / MBF 112"
                   />
+                  <p id="error-field-katalogusszam" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -355,6 +364,7 @@
                     class="input"
                     placeholder="pl. 004281"
                   />
+                  <p id="error-field-blokkSorszam" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -365,6 +375,7 @@
                     class="input"
                     placeholder="pl. 2. album / 14. oldal"
                   />
+                  <p id="error-field-hely" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field">
@@ -378,6 +389,7 @@
                     inputmode="decimal"
                     placeholder="pl. 2500"
                   />
+                  <p id="error-field-becsultErtek" class="field-error" hidden></p>
                 </div>
 
                 <div class="form-field form-field-full">
@@ -388,6 +400,7 @@
                     rows="3"
                     placeholder="Vízjel, fogazat, színárnyalat, beszerzés forrása…"
                   ></textarea>
+                  <p id="error-field-megjegyzes" class="field-error" hidden></p>
                 </div>
               </div>
             </div>
@@ -621,6 +634,62 @@
         <div class="dialog-actions">
           <button type="button" id="confirm-cancel-btn" class="btn btn-secondary">Mégse</button>
           <button type="button" id="confirm-ok-btn" class="btn btn-danger">Törlés</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Duplicate / Similarity Warning Dialog -->
+    <div
+      id="duplicate-modal"
+      class="modal-backdrop modal-center"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="duplicate-title"
+      aria-describedby="duplicate-subtitle"
+      hidden
+    >
+      <div class="dialog-card duplicate-dialog-card">
+        <div class="duplicate-header">
+          <span id="duplicate-severity-badge" class="duplicate-severity-badge">Lehetséges duplikátum</span>
+          <h2 id="duplicate-title" class="dialog-title">Hasonló vagy azonos tétel található</h2>
+          <p id="duplicate-subtitle" class="dialog-message duplicate-subtitle"></p>
+        </div>
+
+        <div id="duplicate-candidate-box" class="duplicate-candidate-box"></div>
+        <div id="duplicate-match-list" class="duplicate-match-list"></div>
+        <p id="duplicate-overflow-note" class="muted-text duplicate-overflow-note" hidden></p>
+
+        <div class="dialog-actions duplicate-dialog-actions">
+          <button type="button" id="duplicate-back-btn" class="btn btn-secondary">Vissza a szerkesztéshez</button>
+          <button type="button" id="duplicate-save-anyway-btn" class="btn btn-primary">Mentés külön tételként</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Image Duplicate / Visual Similarity Warning Dialog -->
+    <div
+      id="image-duplicate-modal"
+      class="modal-backdrop modal-center"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="image-duplicate-title"
+      aria-describedby="image-duplicate-subtitle"
+      hidden
+    >
+      <div class="dialog-card duplicate-dialog-card image-duplicate-dialog-card">
+        <div class="duplicate-header">
+          <span id="image-duplicate-severity-badge" class="duplicate-severity-badge">Hasonló kép található</span>
+          <h2 id="image-duplicate-title" class="dialog-title">Hasonló vagy azonos bélyegkép</h2>
+          <p id="image-duplicate-subtitle" class="dialog-message duplicate-subtitle"></p>
+        </div>
+
+        <div id="image-duplicate-candidate-box" class="duplicate-candidate-box image-duplicate-candidate-box"></div>
+        <div id="image-duplicate-match-list" class="duplicate-match-list image-duplicate-match-list"></div>
+        <p id="image-duplicate-overflow-note" class="muted-text duplicate-overflow-note" hidden></p>
+
+        <div class="dialog-actions duplicate-dialog-actions">
+          <button type="button" id="image-duplicate-discard-btn" class="btn btn-secondary">Másik kép választása</button>
+          <button type="button" id="image-duplicate-keep-btn" class="btn btn-primary">Megtartom ezt a képet</button>
         </div>
       </div>
     </div>

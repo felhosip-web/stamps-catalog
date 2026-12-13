@@ -1,9 +1,12 @@
 import {
   DEFAULT_CONDITIONS,
   DEFAULT_TYPES,
+  backfillMissingImageHashes,
   countStamps,
   deleteStampWithImages,
   fetchDirectModifiedPage,
+  findPotentialDuplicateImages,
+  findPotentialDuplicateStamps,
   getCollectionSummary,
   getFilterFacets,
   getImagesForStamp,
@@ -20,7 +23,8 @@ import {
   requestPersistentStorage,
   saveSettings,
   saveStampWithImages,
-  shouldShowBackupReminder
+  shouldShowBackupReminder,
+  updateStoredImageHashes
 } from './db.js';
 import { exportCollection, importCollection, validateCsvFileSize } from './export.js';
 import {
@@ -33,12 +37,18 @@ import {
   validateImportZipFile
 } from './dnd.js';
 import {
+  assessImageSimilarity,
+  computeImageFingerprintsFromBlob,
+  formatShortHash
+} from './image-similarity.js';
+import {
   computePwaInstallUiState,
   detectInstallPlatform,
   executeInstallTrigger,
   getInstallGuideContent,
   isStandaloneDisplayMode
 } from './pwa-install.js';
+import { validateStampFormInput } from './stamp-validation.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -80,13 +90,18 @@ const state = {
 
   // Form state
   editingId: /** @type {string | null} */ (null),
+  editingUuid: /** @type {string | null} */ (null),
   editingCreatedAt: /** @type {string | null} */ (null),
   frontAction: /** @type {'keep' | 'set' | 'delete'} */ ('keep'),
   frontBlob: /** @type {Blob | null} */ (null),
   frontPreviewUrl: /** @type {string | null} */ (null),
+  frontHashes: /** @type {Record<string, any> | null} */ (null),
   backAction: /** @type {'keep' | 'set' | 'delete'} */ ('keep'),
   backBlob: /** @type {Blob | null} */ (null),
   backPreviewUrl: /** @type {string | null} */ (null),
+  backHashes: /** @type {Record<string, any> | null} */ (null),
+  acknowledgedImageMatchKey: { front: '', back: '' },
+  imageBackfillPromise: /** @type {Promise<number> | null} */ (null),
 
   // Detail modal state
   detailStampId: /** @type {string | null} */ (null),
@@ -208,6 +223,16 @@ const vgrid = {
 let toastTimer = null;
 /** @type {((confirmed: boolean) => void) | null} */
 let confirmResolver = null;
+/** @type {((resolution: { action: 'edit-back' | 'save-anyway' | 'increment-existing' | 'open-existing', stamp?: Record<string, any> }) => void) | null} */
+let duplicateResolver = null;
+/** @type {Array<{ stamp: Record<string, any>, matchKind: 'exact' | 'similar', score: number, reasons: string[] }>} */
+let activeDuplicateMatches = [];
+/** @type {((resolution: { action: 'discard-image' | 'keep-image' | 'dismiss' | 'increment-existing' | 'open-existing', stamp?: Record<string, any> }) => void) | null} */
+let imageDuplicateResolver = null;
+/** @type {Array<Record<string, any>>} */
+let activeImageDuplicateMatches = [];
+/** @type {string[]} */
+let activeImageDuplicateUrls = [];
 
 // Modal Focus Trap & Stack
 /** @type {Array<{ modalId: string, returnFocusEl: HTMLElement | null, onClose?: () => void }>} */
@@ -355,6 +380,571 @@ function closeConfirm(result, restoreFocus = true) {
   if (fn) {
     fn(result);
   }
+}
+
+const FORM_VALIDATED_FIELDS = [
+  'megnevezes',
+  'ev',
+  'db',
+  'sorozatNeve',
+  'tipus',
+  'allapot',
+  'katalogusszam',
+  'blokkSorszam',
+  'hely',
+  'becsultErtek',
+  'megjegyzes'
+];
+
+function setFieldValidationError(fieldName, message) {
+  const inputEl = $(`field-${fieldName}`);
+  const errEl = $(`error-field-${fieldName}`);
+  if (message) {
+    inputEl?.classList.add('is-invalid');
+    inputEl?.setAttribute('aria-invalid', 'true');
+    if (errEl) {
+      inputEl?.setAttribute('aria-describedby', `error-field-${fieldName}`);
+      errEl.textContent = message;
+      errEl.hidden = false;
+    }
+  } else {
+    inputEl?.classList.remove('is-invalid');
+    inputEl?.removeAttribute('aria-invalid');
+    inputEl?.removeAttribute('aria-describedby');
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  }
+}
+
+function clearAllFormValidationErrors() {
+  for (const fieldName of FORM_VALIDATED_FIELDS) {
+    setFieldValidationError(fieldName, null);
+  }
+}
+
+function applyFormValidationErrors(errors, firstErrorField) {
+  for (const fieldName of FORM_VALIDATED_FIELDS) {
+    setFieldValidationError(fieldName, errors[fieldName] || null);
+  }
+  if (firstErrorField) {
+    const target = $(`field-${firstErrorField}`);
+    target?.focus();
+  }
+}
+
+function formatStampComparisonMeta(stamp) {
+  const parts = [];
+  if (stamp.ev) parts.push(String(stamp.ev));
+  if (stamp.sorozatNeve) parts.push(`Sorozat: ${stamp.sorozatNeve}`);
+  if (stamp.tipus) parts.push(String(stamp.tipus));
+  if (stamp.allapot) parts.push(String(stamp.allapot));
+  parts.push(`${formatNumber(stamp.db || 1)} db`);
+  if (stamp.katalogusszam) parts.push(`Kat.: ${stamp.katalogusszam}`);
+  if (stamp.blokkSorszam) parts.push(`Blokk: ${stamp.blokkSorszam}`);
+  if (stamp.hely) parts.push(`Hely: ${stamp.hely}`);
+  const valLabel = formatCurrency(stamp.becsultErtek);
+  if (valLabel) parts.push(valLabel);
+  return parts.join(' · ');
+}
+
+function buildDuplicateSubtitle(duplicateResult) {
+  const { exactCount, similarCount } = duplicateResult;
+  if (exactCount > 0 && similarCount > 0) {
+    return `${formatNumber(exactCount)} pontos egyezés és ${formatNumber(similarCount)} hasonló tétel már szerepel a katalógusban. Válaszd ki, hogyan szeretnéd folytatni:`;
+  }
+  if (exactCount > 0) {
+    return exactCount === 1
+      ? 'A megadott adatok megegyeznek egy már meglévő tétellel. Válaszd ki, hogyan szeretnéd folytatni:'
+      : `${formatNumber(exactCount)} pontosan vagy nagyban egyező tétel már szerepel a katalógusban. Válaszd ki, hogyan szeretnéd folytatni:`;
+  }
+  return similarCount === 1
+    ? 'Egy hasonló bélyeg már szerepel a katalógusban. Ellenőrizd mentés előtt, vagy válassz az alábbi lehetőségek közül:'
+    : `${formatNumber(similarCount)} hasonló tétel már szerepel a katalógusban. Ellenőrizd mentés előtt, vagy válassz az alábbi lehetőségek közül:`;
+}
+
+function askDuplicateResolution(candidate, duplicateResult, { isEditing = false } = {}) {
+  return new Promise((resolve) => {
+    duplicateResolver = resolve;
+    activeDuplicateMatches = duplicateResult.matches || [];
+
+    const badgeEl = $('duplicate-severity-badge');
+    const titleEl = $('duplicate-title');
+    const subtitleEl = $('duplicate-subtitle');
+    const candidateBoxEl = $('duplicate-candidate-box');
+    const listEl = $('duplicate-match-list');
+    const overflowEl = $('duplicate-overflow-note');
+    const saveAnywayBtn = $('duplicate-save-anyway-btn');
+
+    if (badgeEl) {
+      badgeEl.textContent = duplicateResult.hasExactMatch
+        ? 'Lehetséges duplikátum'
+        : 'Hasonló tétel';
+      badgeEl.classList.toggle('is-exact', Boolean(duplicateResult.hasExactMatch));
+    }
+
+    if (titleEl) {
+      titleEl.textContent = duplicateResult.hasExactMatch
+        ? 'Ez a bélyeg már szerepelhet a katalógusban'
+        : 'Hasonló bélyeg található a gyűjteményben';
+    }
+
+    if (subtitleEl) {
+      subtitleEl.textContent = buildDuplicateSubtitle(duplicateResult);
+    }
+
+    if (candidateBoxEl) {
+      const candidateHeading = isEditing ? 'Módosított adatok' : 'Újként megadott adatok';
+      candidateBoxEl.innerHTML = `
+        <span class="duplicate-section-label">${escapeHtml(candidateHeading)}</span>
+        <div class="duplicate-candidate-title">${escapeHtml(candidate.megnevezes)}</div>
+        <div class="duplicate-candidate-meta tabular">${escapeHtml(formatStampComparisonMeta(candidate))}</div>
+      `;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = activeDuplicateMatches
+        .map((match, index) => {
+          const s = match.stamp;
+          const isExact = match.matchKind === 'exact';
+          const currentDb = Math.max(1, Number(s.db) || 1);
+          const addedDb = Math.max(1, Number(candidate.db) || 1);
+          const nextDb = Math.min(1_000_000, currentDb + addedDb);
+          const incrementBtnHtml = !isEditing
+            ? `<button type="button" class="btn btn-secondary" data-dup-action="increment-existing" data-dup-index="${index}">Darabszám növelése (${formatNumber(currentDb)} → ${formatNumber(nextDb)} db)</button>`
+            : '';
+          const reasonsHtml = (match.reasons || [])
+            .map((r) => `<span class="duplicate-reason-tag">${escapeHtml(r)}</span>`)
+            .join('');
+
+          return `
+            <article class="duplicate-match-card ${isExact ? 'is-exact' : ''}">
+              <div class="duplicate-match-top">
+                <div class="duplicate-match-id-row">
+                  <span class="mono-id">${escapeHtml(s.id)}</span>
+                  <span class="duplicate-match-badge ${isExact ? 'is-exact' : ''}">${isExact ? 'Pontos egyezés' : 'Hasonló'}</span>
+                </div>
+              </div>
+              <h3 class="duplicate-match-title">${escapeHtml(s.megnevezes)}</h3>
+              <div class="duplicate-match-meta tabular">${escapeHtml(formatStampComparisonMeta(s))}</div>
+              ${reasonsHtml ? `<div class="duplicate-match-reasons">${reasonsHtml}</div>` : ''}
+              <div class="duplicate-match-actions">
+                ${incrementBtnHtml}
+                <button type="button" class="btn btn-secondary" data-dup-action="open-existing" data-dup-index="${index}">Meglévő szerkesztése</button>
+              </div>
+            </article>
+          `;
+        })
+        .join('');
+    }
+
+    if (overflowEl) {
+      const hiddenCount = Math.max(0, (duplicateResult.totalMatches || 0) - activeDuplicateMatches.length);
+      if (hiddenCount > 0) {
+        overflowEl.textContent = `További ${formatNumber(hiddenCount)} hasonló tétel is található a gyűjteményben.`;
+        overflowEl.hidden = false;
+      } else {
+        overflowEl.textContent = '';
+        overflowEl.hidden = true;
+      }
+    }
+
+    if (saveAnywayBtn) {
+      saveAnywayBtn.textContent = isEditing ? 'Módosítások mentése mégis' : 'Mentés külön tételként';
+    }
+
+    openManagedModal('duplicate-modal', 'duplicate-back-btn', () => {
+      activeDuplicateMatches = [];
+      if (duplicateResolver) {
+        const fn = duplicateResolver;
+        duplicateResolver = null;
+        fn({ action: 'edit-back' });
+      }
+    });
+  });
+}
+
+function closeDuplicateModal(resolution = { action: 'edit-back' }, restoreFocus = true) {
+  const fn = duplicateResolver;
+  duplicateResolver = null;
+  activeDuplicateMatches = [];
+  closeManagedModal('duplicate-modal', {
+    restoreFocus,
+    fallbackFocusEl: $('field-megnevezes')
+  });
+  if (fn) {
+    fn(resolution);
+  }
+}
+
+function extractHashFields(record) {
+  if (!record || (!record.sha256 && !record.dhash)) return null;
+  return {
+    sha256: String(record.sha256 || ''),
+    rawSha256: String(record.rawSha256 || record.sha256 || ''),
+    dhash: String(record.dhash || ''),
+    ahash: String(record.ahash || ''),
+    colorSig: String(record.colorSig || ''),
+    isFlat: Boolean(record.isFlat),
+    width: Number(record.width) || 0,
+    height: Number(record.height) || 0
+  };
+}
+
+function buildHashIndexHtml(hashes) {
+  if (!hashes || (!hashes.sha256 && !hashes.dhash)) return '';
+  const chips = [];
+  if (hashes.sha256) {
+    chips.push(
+      `<span class="hash-chip" title="SHA-256: ${escapeHtml(hashes.sha256)}"><span class="hash-chip-key">SHA-256</span><span class="hash-chip-val">${escapeHtml(formatShortHash(hashes.sha256, 10))}</span></span>`
+    );
+  }
+  if (hashes.dhash) {
+    const titleAttr = `Vizuális (dHash): ${hashes.dhash}${hashes.ahash ? ` · aHash: ${hashes.ahash}` : ''}`;
+    chips.push(
+      `<span class="hash-chip" title="${escapeHtml(titleAttr)}"><span class="hash-chip-key">Vizuális</span><span class="hash-chip-val">${escapeHtml(hashes.dhash)}</span></span>`
+    );
+  }
+  return chips.join('');
+}
+
+function renderHashIndexElement(el, hashes) {
+  if (!el) return;
+  const html = buildHashIndexHtml(hashes);
+  el.innerHTML = html;
+  el.hidden = !html;
+}
+
+function buildImageAckKey(hashes) {
+  if (!hashes) return '';
+  return `${hashes.sha256 || ''}|${hashes.rawSha256 || ''}|${hashes.dhash || ''}`;
+}
+
+async function ensureImageHashIndexReady() {
+  if (!state.imageBackfillPromise) {
+    state.imageBackfillPromise = backfillMissingImageHashes(computeImageFingerprintsFromBlob, {
+      batchSize: 15
+    })
+      .catch(() => 0)
+      .finally(() => {
+        state.imageBackfillPromise = null;
+      });
+  }
+  return state.imageBackfillPromise;
+}
+
+async function checkImageDuplicatesForSlot(side, hashes) {
+  if (!hashes || (!hashes.sha256 && !hashes.rawSha256 && !hashes.dhash)) {
+    return null;
+  }
+
+  await ensureImageHashIndexReady();
+
+  /** @type {Array<Record<string, any>>} */
+  const matches = [];
+  let exactCount = 0;
+  let similarCount = 0;
+
+  const otherSide = side === 'front' ? 'back' : 'front';
+  const otherHashes = otherSide === 'front' ? state.frontHashes : state.backHashes;
+  const otherPreviewUrl = otherSide === 'front' ? state.frontPreviewUrl : state.backPreviewUrl;
+  const otherAction = otherSide === 'front' ? state.frontAction : state.backAction;
+  if (otherAction !== 'delete' && otherHashes) {
+    const selfAssessment = assessImageSimilarity(hashes, otherHashes);
+    if (selfAssessment) {
+      if (selfAssessment.matchKind === 'exact') exactCount += 1;
+      else similarCount += 1;
+      matches.push({
+        isCurrentFormSlot: true,
+        side: otherSide,
+        previewUrl: otherPreviewUrl,
+        hashes: otherHashes,
+        stamp: null,
+        blob: null,
+        matchKind: selfAssessment.matchKind,
+        similarity: selfAssessment.similarity,
+        reasons: [
+          ...selfAssessment.reasons,
+          `Ugyanennek a bélyegnek a ${otherSide === 'front' ? 'előlap' : 'hátoldal'} mezője`
+        ]
+      });
+    }
+  }
+
+  const excludeImageId = state.editingUuid ? `${state.editingUuid}_${side}` : null;
+  const catalogResult = await findPotentialDuplicateImages(hashes, {
+    excludeStampId: state.editingId,
+    excludeImageId,
+    maxResults: 6
+  });
+
+  exactCount += catalogResult.exactCount || 0;
+  similarCount += catalogResult.similarCount || 0;
+  for (const m of catalogResult.matches || []) {
+    matches.push({
+      isCurrentFormSlot: false,
+      ...m
+    });
+  }
+
+  if (matches.length === 0) {
+    return null;
+  }
+
+  return {
+    totalMatches: exactCount + similarCount,
+    exactCount,
+    similarCount,
+    hasExactMatch: exactCount > 0,
+    matches
+  };
+}
+
+function cleanupImageDuplicateUrls() {
+  for (const url of activeImageDuplicateUrls) {
+    URL.revokeObjectURL(url);
+  }
+  activeImageDuplicateUrls = [];
+}
+
+function askImageDuplicateResolution(
+  { side, previewUrl, hashes, duplicateResult, isEditing = false, addedDb = 1 }
+) {
+  return new Promise((resolve) => {
+    cleanupImageDuplicateUrls();
+    imageDuplicateResolver = resolve;
+    activeImageDuplicateMatches = duplicateResult.matches || [];
+
+    const badgeEl = $('image-duplicate-severity-badge');
+    const titleEl = $('image-duplicate-title');
+    const subtitleEl = $('image-duplicate-subtitle');
+    const candidateBoxEl = $('image-duplicate-candidate-box');
+    const listEl = $('image-duplicate-match-list');
+    const overflowEl = $('image-duplicate-overflow-note');
+
+    const slotLabel = side === 'back' ? 'Hátoldal' : 'Előlap';
+
+    if (badgeEl) {
+      badgeEl.textContent = duplicateResult.hasExactMatch
+        ? 'Azonos kép található'
+        : 'Hasonló kép található';
+      badgeEl.classList.toggle('is-exact', Boolean(duplicateResult.hasExactMatch));
+    }
+
+    if (titleEl) {
+      titleEl.textContent = duplicateResult.hasExactMatch
+        ? 'Ez a kép már szerepel a katalógusban'
+        : 'Vizuálisan hasonló kép található';
+    }
+
+    if (subtitleEl) {
+      subtitleEl.textContent = duplicateResult.hasExactMatch
+        ? `A feltöltött ${slotLabel.toLowerCase()} kép ujjlenyomata megegyezik egy meglévő képpel. Válaszd ki, mit szeretnél tenni:`
+        : `A feltöltött ${slotLabel.toLowerCase()} kép hasonlít egy vagy több már tárolt bélyegképre. Ellenőrizd az alábbi egyezéseket:`;
+    }
+
+    if (candidateBoxEl) {
+      const candidateHashHtml = buildHashIndexHtml(hashes);
+      candidateBoxEl.innerHTML = `
+        <span class="duplicate-section-label">Feltöltött kép (${escapeHtml(slotLabel)})</span>
+        <div class="image-duplicate-candidate-row">
+          <div class="image-duplicate-thumb-wrap">
+            ${
+              previewUrl
+                ? `<img src="${escapeHtml(previewUrl)}" class="image-duplicate-thumb" alt="Feltöltött ${escapeHtml(slotLabel.toLowerCase())} kép" />`
+                : '<span class="image-duplicate-thumb-empty">Nincs előnézet</span>'
+            }
+          </div>
+          <div class="image-duplicate-info">
+            <div class="duplicate-candidate-meta tabular">
+              ${hashes?.width && hashes?.height ? `${hashes.width}×${hashes.height} px` : 'Új feltöltés'}
+            </div>
+            ${candidateHashHtml ? `<div class="photo-hash-index">${candidateHashHtml}</div>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    if (listEl) {
+      const parsedAddedDb = Math.max(1, Number(addedDb) || 1);
+      listEl.innerHTML = activeImageDuplicateMatches
+        .map((match, index) => {
+          const isExact = match.matchKind === 'exact';
+          const sideLabel = match.side === 'back' ? 'Hátoldal' : 'Előlap';
+          const similarityPill = `${Math.max(1, Math.min(100, Number(match.similarity) || 0))}% egyezés`;
+          const hashHtml = buildHashIndexHtml(match.hashes);
+          const reasonsHtml = (match.reasons || [])
+            .map((r) => `<span class="duplicate-reason-tag">${escapeHtml(r)}</span>`)
+            .join('');
+
+          let thumbUrl = '';
+          if (match.isCurrentFormSlot && match.previewUrl) {
+            thumbUrl = match.previewUrl;
+          } else if (match.blob) {
+            thumbUrl = URL.createObjectURL(match.blob);
+            activeImageDuplicateUrls.push(thumbUrl);
+          }
+
+          if (match.isCurrentFormSlot) {
+            return `
+              <article class="duplicate-match-card ${isExact ? 'is-exact' : ''}">
+                <div class="duplicate-match-top">
+                  <div class="duplicate-match-id-row">
+                    <span class="mono-id">Jelenlegi űrlap · ${escapeHtml(sideLabel)}</span>
+                    <span class="duplicate-match-badge ${isExact ? 'is-exact' : ''}">${isExact ? 'Azonos kép' : 'Hasonló'}</span>
+                    <span class="image-duplicate-similarity-pill">${escapeHtml(similarityPill)}</span>
+                  </div>
+                </div>
+                <div class="image-duplicate-match-row">
+                  <div class="image-duplicate-thumb-wrap">
+                    ${
+                      thumbUrl
+                        ? `<img src="${escapeHtml(thumbUrl)}" class="image-duplicate-thumb" alt="${escapeHtml(sideLabel)} egyezés" />`
+                        : '<span class="image-duplicate-thumb-empty">Nincs kép</span>'
+                    }
+                  </div>
+                  <div class="image-duplicate-info">
+                    <h3 class="duplicate-match-title">Ugyanennek a bélyegnek a másik oldala</h3>
+                    ${hashHtml ? `<div class="photo-hash-index">${hashHtml}</div>` : ''}
+                    ${reasonsHtml ? `<div class="duplicate-match-reasons">${reasonsHtml}</div>` : ''}
+                  </div>
+                </div>
+              </article>
+            `;
+          }
+
+          const s = match.stamp;
+          const displayId = s?.id || match.stampId || 'Ismeretlen';
+          const displayTitle = s?.megnevezes || `Bélyeg (${displayId})`;
+          const metaLine = s ? formatStampComparisonMeta(s) : '';
+          const currentDb = Math.max(1, Number(s?.db) || 1);
+          const nextDb = Math.min(1_000_000, currentDb + parsedAddedDb);
+
+          const actionsHtml = s
+            ? `
+              <div class="duplicate-match-actions">
+                ${
+                  !isEditing
+                    ? `<button type="button" class="btn btn-secondary" data-img-dup-action="increment-existing" data-img-dup-index="${index}">Darabszám növelése (${formatNumber(currentDb)} → ${formatNumber(nextDb)} db)</button>`
+                    : ''
+                }
+                <button type="button" class="btn btn-secondary" data-img-dup-action="open-existing" data-img-dup-index="${index}">Meglévő szerkesztése</button>
+              </div>
+            `
+            : '';
+
+          return `
+            <article class="duplicate-match-card ${isExact ? 'is-exact' : ''}">
+              <div class="duplicate-match-top">
+                <div class="duplicate-match-id-row">
+                  <span class="mono-id">${escapeHtml(displayId)} · ${escapeHtml(sideLabel)}</span>
+                  <span class="duplicate-match-badge ${isExact ? 'is-exact' : ''}">${isExact ? 'Azonos kép' : 'Hasonló'}</span>
+                  <span class="image-duplicate-similarity-pill">${escapeHtml(similarityPill)}</span>
+                </div>
+              </div>
+              <div class="image-duplicate-match-row">
+                <div class="image-duplicate-thumb-wrap">
+                  ${
+                    thumbUrl
+                      ? `<img src="${escapeHtml(thumbUrl)}" class="image-duplicate-thumb" alt="${escapeHtml(displayTitle)}" />`
+                      : '<span class="image-duplicate-thumb-empty">Nincs kép</span>'
+                  }
+                </div>
+                <div class="image-duplicate-info">
+                  <h3 class="duplicate-match-title">${escapeHtml(displayTitle)}</h3>
+                  ${metaLine ? `<div class="duplicate-match-meta tabular">${escapeHtml(metaLine)}</div>` : ''}
+                  ${hashHtml ? `<div class="photo-hash-index">${hashHtml}</div>` : ''}
+                  ${reasonsHtml ? `<div class="duplicate-match-reasons">${reasonsHtml}</div>` : ''}
+                </div>
+              </div>
+              ${actionsHtml}
+            </article>
+          `;
+        })
+        .join('');
+    }
+
+    if (overflowEl) {
+      const hiddenCount = Math.max(
+        0,
+        (duplicateResult.totalMatches || 0) - activeImageDuplicateMatches.length
+      );
+      if (hiddenCount > 0) {
+        overflowEl.textContent = `További ${formatNumber(hiddenCount)} hasonló kép is található a gyűjteményben.`;
+        overflowEl.hidden = false;
+      } else {
+        overflowEl.textContent = '';
+        overflowEl.hidden = true;
+      }
+    }
+
+    openManagedModal('image-duplicate-modal', 'image-duplicate-discard-btn', () => {
+      activeImageDuplicateMatches = [];
+      cleanupImageDuplicateUrls();
+      if (imageDuplicateResolver) {
+        const fn = imageDuplicateResolver;
+        imageDuplicateResolver = null;
+        fn({ action: 'dismiss' });
+      }
+    });
+  });
+}
+
+function closeImageDuplicateModal(resolution = { action: 'dismiss' }, restoreFocus = true) {
+  const fn = imageDuplicateResolver;
+  imageDuplicateResolver = null;
+  activeImageDuplicateMatches = [];
+  cleanupImageDuplicateUrls();
+  closeManagedModal('image-duplicate-modal', {
+    restoreFocus,
+    fallbackFocusEl: $('field-megnevezes')
+  });
+  if (fn) {
+    fn(resolution);
+  }
+}
+
+async function applyExistingStampResolutionFromImageModal(resolution) {
+  if (resolution.action === 'open-existing' && resolution.stamp?.id) {
+    state.formDirty = false;
+    resetFormImagesState();
+    clearAllFormValidationErrors();
+    await openEditStampForm(resolution.stamp.id);
+    showToast(`Megnyitva szerkesztésre: ${resolution.stamp.id}`);
+    return true;
+  }
+
+  if (resolution.action === 'increment-existing' && resolution.stamp?.id) {
+    const dbInput = /** @type {HTMLInputElement | null} */ ($('field-db'));
+    const addedDb = Math.max(1, parseInt(dbInput?.value || '1', 10) || 1);
+    const latestExisting = (await getStampById(resolution.stamp.id)) || resolution.stamp;
+    const currentDb = Math.max(1, Number(latestExisting.db) || 1);
+    const nextDb = Math.min(1_000_000, currentDb + addedDb);
+    const updated = await saveStampWithImages(
+      {
+        ...latestExisting,
+        db: nextDb
+      },
+      {
+        frontAction: 'keep',
+        backAction: 'keep'
+      }
+    );
+
+    invalidateThumbCache(updated.uuid || updated.id);
+    clearStampCaches();
+    state.seriesLoadedPages.clear();
+    state.formDirty = false;
+    resetFormImagesState();
+    clearAllFormValidationErrors();
+    await refreshFacetsAndCounts();
+    setActiveView('list');
+    showToast(`Darabszám frissítve: ${updated.id} (${formatNumber(updated.db)} db)`);
+    return true;
+  }
+
+  return false;
 }
 
 function openLightbox(url) {
@@ -1626,24 +2216,28 @@ function resetFormImagesState() {
   state.frontAction = 'keep';
   state.frontBlob = null;
   state.frontPreviewUrl = null;
+  state.frontHashes = null;
   state.backAction = 'keep';
   state.backBlob = null;
   state.backPreviewUrl = null;
+  state.backHashes = null;
+  state.acknowledgedImageMatchKey = { front: '', back: '' };
 
   $('front-camera-input').value = '';
   $('front-file-input').value = '';
   $('back-camera-input').value = '';
   $('back-file-input').value = '';
 
-  updatePhotoSlotUI('front', null, '');
-  updatePhotoSlotUI('back', null, '');
+  updatePhotoSlotUI('front', null, '', null);
+  updatePhotoSlotUI('back', null, '', null);
 }
 
-function updatePhotoSlotUI(side, url, metaText) {
+function updatePhotoSlotUI(side, url, metaText, hashes = null) {
   const img = /** @type {HTMLImageElement} */ ($(`${side}-preview-img`));
   const placeholder = $(`${side}-preview-placeholder`);
   const removeBtn = $(`${side}-remove-btn`);
   const metaEl = $(`${side}-photo-meta`);
+  const hashIndexEl = $(`${side}-photo-hash-index`);
 
   if (url) {
     img.src = url;
@@ -1657,13 +2251,16 @@ function updatePhotoSlotUI(side, url, metaText) {
     removeBtn.hidden = true;
   }
   metaEl.textContent = metaText || '';
+  renderHashIndexElement(hashIndexEl, url ? hashes : null);
 }
 
 async function openNewStampForm(prefill = null) {
   populateSelectOptions();
   resetFormImagesState();
+  clearAllFormValidationErrors();
 
   state.editingId = null;
+  state.editingUuid = null;
   state.editingCreatedAt = null;
   state.formDirty = false;
   state.frontAction = 'delete';
@@ -1713,8 +2310,10 @@ async function openEditStampForm(stampId) {
 
   populateSelectOptions();
   resetFormImagesState();
+  clearAllFormValidationErrors();
 
   state.editingId = stamp.id;
+  state.editingUuid = stamp.uuid || null;
   state.editingCreatedAt = stamp.letrehozva || null;
   state.formDirty = false;
 
@@ -1756,15 +2355,45 @@ async function openEditStampForm(stampId) {
   try {
     const imgs = await getImagesForStamp(stamp.uuid, stamp.id);
     if (state.activeView !== 'form' || state.editingId !== stamp.id) return;
+
+    const missingUpdates = [];
+
     if (imgs.front && imgs.front.blob) {
       state.frontPreviewUrl = URL.createObjectURL(imgs.front.blob);
+      const frontHashes = extractHashFields(imgs.front);
+      state.frontHashes = frontHashes;
       const kb = Math.round(imgs.front.blob.size / 1024);
-      updatePhotoSlotUI('front', state.frontPreviewUrl, `Mentett kép · ${kb} KB`);
+      updatePhotoSlotUI('front', state.frontPreviewUrl, `Mentett kép · ${kb} KB`, frontHashes);
+
+      if (!frontHashes || !frontHashes.sha256 || !frontHashes.dhash) {
+        const computed = await computeImageFingerprintsFromBlob(imgs.front.blob);
+        if (state.activeView === 'form' && state.editingId === stamp.id && state.frontAction === 'keep') {
+          state.frontHashes = computed;
+          renderHashIndexElement($('front-photo-hash-index'), computed);
+        }
+        missingUpdates.push({ id: imgs.front.id, ...computed });
+      }
     }
+
     if (imgs.back && imgs.back.blob) {
       state.backPreviewUrl = URL.createObjectURL(imgs.back.blob);
+      const backHashes = extractHashFields(imgs.back);
+      state.backHashes = backHashes;
       const kb = Math.round(imgs.back.blob.size / 1024);
-      updatePhotoSlotUI('back', state.backPreviewUrl, `Mentett kép · ${kb} KB`);
+      updatePhotoSlotUI('back', state.backPreviewUrl, `Mentett kép · ${kb} KB`, backHashes);
+
+      if (!backHashes || !backHashes.sha256 || !backHashes.dhash) {
+        const computed = await computeImageFingerprintsFromBlob(imgs.back.blob);
+        if (state.activeView === 'form' && state.editingId === stamp.id && state.backAction === 'keep') {
+          state.backHashes = computed;
+          renderHashIndexElement($('back-photo-hash-index'), computed);
+        }
+        missingUpdates.push({ id: imgs.back.id, ...computed });
+      }
+    }
+
+    if (missingUpdates.length > 0) {
+      updateStoredImageHashes(missingUpdates).catch(() => {});
     }
   } catch {
     // ignore image load issue
@@ -1784,6 +2413,9 @@ async function handlePhotoSelected(side, file) {
     const { blob, width, height } = await resizeImageToJpeg(file, 800, 0.8);
     if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') return;
 
+    const hashes = await computeImageFingerprintsFromBlob(blob, file);
+    if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') return;
+
     const kb = Math.max(1, Math.round(blob.size / 1024));
     const url = URL.createObjectURL(blob);
     if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') {
@@ -1796,15 +2428,50 @@ async function handlePhotoSelected(side, file) {
       state.frontAction = 'set';
       state.frontBlob = blob;
       state.frontPreviewUrl = url;
+      state.frontHashes = hashes;
     } else {
       if (state.backPreviewUrl) URL.revokeObjectURL(state.backPreviewUrl);
       state.backAction = 'set';
       state.backBlob = blob;
       state.backPreviewUrl = url;
+      state.backHashes = hashes;
     }
+    state.acknowledgedImageMatchKey[targetSide] = '';
 
     state.formDirty = true;
-    updatePhotoSlotUI(targetSide, url, `${width}×${height} px · ${kb} KB`);
+    updatePhotoSlotUI(targetSide, url, `${width}×${height} px · ${kb} KB`, hashes);
+
+    const dupResult = await checkImageDuplicatesForSlot(targetSide, hashes);
+    if (token !== state.photoLoadSeq[targetSide] || state.activeView !== 'form') return;
+
+    if (dupResult && dupResult.totalMatches > 0) {
+      const dbInput = /** @type {HTMLInputElement | null} */ ($('field-db'));
+      const addedDb = Math.max(1, parseInt(dbInput?.value || '1', 10) || 1);
+      const resolution = await askImageDuplicateResolution({
+        side: targetSide,
+        previewUrl: url,
+        hashes,
+        duplicateResult: dupResult,
+        isEditing: Boolean(state.editingId),
+        addedDb
+      });
+
+      if (resolution.action === 'discard-image') {
+        removeFormPhoto(targetSide);
+        showToast('A kiválasztott kép elvetve, válassz másikat.');
+        return;
+      }
+
+      if (resolution.action === 'keep-image') {
+        state.acknowledgedImageMatchKey[targetSide] = buildImageAckKey(hashes);
+        showToast('Kép megtartva az űrlapon.');
+        return;
+      }
+
+      if (resolution.action === 'open-existing' || resolution.action === 'increment-existing') {
+        await applyExistingStampResolutionFromImageModal(resolution);
+      }
+    }
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Nem sikerült feldolgozni a képet.');
   }
@@ -1818,6 +2485,8 @@ function removeFormPhoto(side) {
     state.frontAction = 'delete';
     state.frontBlob = null;
     state.frontPreviewUrl = null;
+    state.frontHashes = null;
+    state.acknowledgedImageMatchKey.front = '';
     $('front-camera-input').value = '';
     $('front-file-input').value = '';
   } else {
@@ -1825,20 +2494,46 @@ function removeFormPhoto(side) {
     state.backAction = 'delete';
     state.backBlob = null;
     state.backPreviewUrl = null;
+    state.backHashes = null;
+    state.acknowledgedImageMatchKey.back = '';
     $('back-camera-input').value = '';
     $('back-file-input').value = '';
   }
   state.formDirty = true;
-  updatePhotoSlotUI(targetSide, null, '');
+  updatePhotoSlotUI(targetSide, null, '', null);
 }
 
 async function handleFormSubmit(e) {
   e.preventDefault();
 
-  const megnevezes = $('field-megnevezes').value.trim();
-  if (!megnevezes) {
-    showToast('Add meg a bélyeg megnevezését!');
-    $('field-megnevezes').focus();
+  const dbInput = /** @type {HTMLInputElement} */ ($('field-db'));
+  const ertekInput = /** @type {HTMLInputElement} */ ($('field-becsultErtek'));
+  const validation = validateStampFormInput(
+    {
+      megnevezes: /** @type {HTMLInputElement} */ ($('field-megnevezes')).value,
+      ev: /** @type {HTMLInputElement} */ ($('field-ev')).value,
+      db: dbInput.value,
+      sorozatNeve: /** @type {HTMLInputElement} */ ($('field-sorozatNeve')).value,
+      tipus: /** @type {HTMLSelectElement} */ ($('field-tipus')).value,
+      allapot: /** @type {HTMLSelectElement} */ ($('field-allapot')).value,
+      katalogusszam: /** @type {HTMLInputElement} */ ($('field-katalogusszam')).value,
+      blokkSorszam: /** @type {HTMLInputElement} */ ($('field-blokkSorszam')).value,
+      hely: /** @type {HTMLInputElement} */ ($('field-hely')).value,
+      becsultErtek: ertekInput.value,
+      megjegyzes: /** @type {HTMLTextAreaElement} */ ($('field-megjegyzes')).value
+    },
+    {
+      badInputs: {
+        db: Boolean(dbInput?.validity?.badInput),
+        becsultErtek: Boolean(ertekInput?.validity?.badInput)
+      }
+    }
+  );
+
+  applyFormValidationErrors(validation.errors, validation.firstErrorField);
+  if (!validation.valid) {
+    const firstMsg = validation.firstErrorField ? validation.errors[validation.firstErrorField] : '';
+    showToast(firstMsg || 'Ellenőrizd a megadott adatokat!');
     return;
   }
 
@@ -1846,28 +2541,119 @@ async function handleFormSubmit(e) {
   saveBtn.disabled = true;
 
   try {
-    const rawVal = $('field-becsultErtek').value.trim();
     const stampPayload = {
       id: state.editingId || undefined,
       letrehozva: state.editingCreatedAt || undefined,
-      ev: $('field-ev').value.trim(),
-      megnevezes,
-      sorozatNeve: $('field-sorozatNeve').value.trim(),
-      tipus: $('field-tipus').value,
-      allapot: $('field-allapot').value,
-      db: Math.max(1, parseInt($('field-db').value, 10) || 1),
-      katalogusszam: $('field-katalogusszam').value.trim(),
-      blokkSorszam: $('field-blokkSorszam').value.trim(),
-      hely: $('field-hely').value.trim(),
-      becsultErtek: rawVal === '' ? null : Number(rawVal),
-      megjegyzes: $('field-megjegyzes').value.trim()
+      ...validation.normalized
     };
+
+    // Guard image duplicate / similarity checks for unacknowledged newly set images
+    for (const side of /** @type {const} */ (['front', 'back'])) {
+      const action = side === 'front' ? state.frontAction : state.backAction;
+      const blob = side === 'front' ? state.frontBlob : state.backBlob;
+      if (action !== 'set' || !blob) continue;
+
+      let hashes = side === 'front' ? state.frontHashes : state.backHashes;
+      if (!hashes) {
+        hashes = await computeImageFingerprintsFromBlob(blob);
+        if (side === 'front') state.frontHashes = hashes;
+        else state.backHashes = hashes;
+        renderHashIndexElement($(`${side}-photo-hash-index`), hashes);
+      }
+
+      const ackKey = buildImageAckKey(hashes);
+      if (state.acknowledgedImageMatchKey[side] !== ackKey) {
+        const imgDupResult = await checkImageDuplicatesForSlot(side, hashes);
+        if (imgDupResult && imgDupResult.totalMatches > 0) {
+          const resolution = await askImageDuplicateResolution({
+            side,
+            previewUrl: side === 'front' ? state.frontPreviewUrl : state.backPreviewUrl,
+            hashes,
+            duplicateResult: imgDupResult,
+            isEditing: Boolean(state.editingId),
+            addedDb: stampPayload.db
+          });
+
+          if (resolution.action === 'discard-image') {
+            removeFormPhoto(side);
+            showToast('A kiválasztott kép elvetve, válassz másikat.');
+            return;
+          }
+
+          if (resolution.action === 'dismiss') {
+            return;
+          }
+
+          if (resolution.action === 'open-existing' || resolution.action === 'increment-existing') {
+            await applyExistingStampResolutionFromImageModal(resolution);
+            return;
+          }
+
+          if (resolution.action === 'keep-image') {
+            state.acknowledgedImageMatchKey[side] = ackKey;
+          }
+        }
+      }
+    }
+
+    const duplicateResult = await findPotentialDuplicateStamps(stampPayload, {
+      excludeId: state.editingId,
+      maxResults: 8
+    });
+
+    if (duplicateResult.totalMatches > 0) {
+      const resolution = await askDuplicateResolution(stampPayload, duplicateResult, {
+        isEditing: Boolean(state.editingId)
+      });
+
+      if (resolution.action === 'edit-back') {
+        return;
+      }
+
+      if (resolution.action === 'open-existing' && resolution.stamp?.id) {
+        state.formDirty = false;
+        resetFormImagesState();
+        clearAllFormValidationErrors();
+        await openEditStampForm(resolution.stamp.id);
+        showToast(`Megnyitva szerkesztésre: ${resolution.stamp.id}`);
+        return;
+      }
+
+      if (resolution.action === 'increment-existing' && resolution.stamp?.id) {
+        const latestExisting = (await getStampById(resolution.stamp.id)) || resolution.stamp;
+        const currentDb = Math.max(1, Number(latestExisting.db) || 1);
+        const nextDb = Math.min(1_000_000, currentDb + stampPayload.db);
+        const updated = await saveStampWithImages(
+          {
+            ...latestExisting,
+            db: nextDb
+          },
+          {
+            frontAction: 'keep',
+            backAction: 'keep'
+          }
+        );
+
+        invalidateThumbCache(updated.uuid || updated.id);
+        clearStampCaches();
+        state.seriesLoadedPages.clear();
+        state.formDirty = false;
+        resetFormImagesState();
+        clearAllFormValidationErrors();
+        await refreshFacetsAndCounts();
+        setActiveView('list');
+        showToast(`Darabszám frissítve: ${updated.id} (${formatNumber(updated.db)} db)`);
+        return;
+      }
+    }
 
     const saved = await saveStampWithImages(stampPayload, {
       frontAction: state.frontAction,
       frontBlob: state.frontBlob,
+      frontHashes: state.frontHashes,
       backAction: state.backAction,
-      backBlob: state.backBlob
+      backBlob: state.backBlob,
+      backHashes: state.backHashes
     });
 
     invalidateThumbCache(saved.uuid || saved.id);
@@ -1875,6 +2661,7 @@ async function handleFormSubmit(e) {
     state.seriesLoadedPages.clear();
     state.formDirty = false;
     resetFormImagesState();
+    clearAllFormValidationErrors();
     await refreshFacetsAndCounts();
     setActiveView('list');
     showToast(`Mentve: ${saved.id}`);
@@ -1936,27 +2723,44 @@ async function openDetailModal(stampId) {
   }
 
   const photoBlocks = [];
+  const missingHashTasks = [];
 
   if (imgs.front && imgs.front.blob) {
     const url = URL.createObjectURL(imgs.front.blob);
     state.detailObjectUrls.push(url);
+    const frontHashes = extractHashFields(imgs.front);
+    const frontHashHtml = buildHashIndexHtml(frontHashes);
     photoBlocks.push(`
-      <button type="button" class="detail-photo-btn" data-zoom-url="${url}">
-        <img src="${url}" alt="${escapeHtml(stamp.megnevezes)} előlap" />
-        <span class="detail-photo-caption">Előlap (koppints a nagyításhoz)</span>
-      </button>
+      <div class="detail-photo-card">
+        <button type="button" class="detail-photo-btn" data-zoom-url="${url}">
+          <img src="${url}" alt="${escapeHtml(stamp.megnevezes)} előlap" />
+          <span class="detail-photo-caption">Előlap (koppints a nagyításhoz)</span>
+        </button>
+        <div class="photo-hash-index" data-detail-hash-side="front" ${frontHashHtml ? '' : 'hidden'}>${frontHashHtml}</div>
+      </div>
     `);
+    if (!frontHashes || !frontHashes.sha256 || !frontHashes.dhash) {
+      missingHashTasks.push({ side: 'front', record: imgs.front });
+    }
   }
 
   if (imgs.back && imgs.back.blob) {
     const url = URL.createObjectURL(imgs.back.blob);
     state.detailObjectUrls.push(url);
+    const backHashes = extractHashFields(imgs.back);
+    const backHashHtml = buildHashIndexHtml(backHashes);
     photoBlocks.push(`
-      <button type="button" class="detail-photo-btn" data-zoom-url="${url}">
-        <img src="${url}" alt="${escapeHtml(stamp.megnevezes)} hátoldal" />
-        <span class="detail-photo-caption">Hátoldal (koppints a nagyításhoz)</span>
-      </button>
+      <div class="detail-photo-card">
+        <button type="button" class="detail-photo-btn" data-zoom-url="${url}">
+          <img src="${url}" alt="${escapeHtml(stamp.megnevezes)} hátoldal" />
+          <span class="detail-photo-caption">Hátoldal (koppints a nagyításhoz)</span>
+        </button>
+        <div class="photo-hash-index" data-detail-hash-side="back" ${backHashHtml ? '' : 'hidden'}>${backHashHtml}</div>
+      </div>
     `);
+    if (!backHashes || !backHashes.sha256 || !backHashes.dhash) {
+      missingHashTasks.push({ side: 'back', record: imgs.back });
+    }
   }
 
   const hasPhotos = photoBlocks.length > 0;
@@ -1995,6 +2799,29 @@ async function openDetailModal(stampId) {
   `;
 
   detailBody.innerHTML = photosHtml + kvHtml;
+
+  if (missingHashTasks.length > 0) {
+    (async () => {
+      const updates = [];
+      for (const task of missingHashTasks) {
+        try {
+          const fp = await computeImageFingerprintsFromBlob(task.record.blob);
+          if (fp && (fp.sha256 || fp.dhash)) {
+            updates.push({ id: task.record.id, ...fp });
+            if (state.detailStampId === stamp.id && !$('detail-modal').hidden) {
+              const targetEl = detailBody.querySelector(`[data-detail-hash-side="${task.side}"]`);
+              renderHashIndexElement(targetEl, fp);
+            }
+          }
+        } catch {
+          // ignore lazy hash error
+        }
+      }
+      if (updates.length > 0) {
+        await updateStoredImageHashes(updates).catch(() => {});
+      }
+    })();
+  }
 }
 
 // Summary View (Streaming Cursor Aggregation — Zero Heap Explosion & Zero Blobs)
@@ -2556,27 +3383,38 @@ function bindEvents() {
     const input = /** @type {HTMLInputElement} */ ($('field-db'));
     const val = Math.max(1, (parseInt(input.value, 10) || 1) - 1);
     input.value = String(val);
+    setFieldValidationError('db', null);
     state.formDirty = true;
   });
   $('db-plus-btn').addEventListener('click', () => {
     const input = /** @type {HTMLInputElement} */ ($('field-db'));
     const val = Math.max(1, (parseInt(input.value, 10) || 1) + 1);
     input.value = String(val);
+    setFieldValidationError('db', null);
     state.formDirty = true;
   });
 
   // Form submit, dirty tracking & cancel
   const stampForm = $('stamp-form');
-  stampForm.addEventListener('input', () => {
+  stampForm.addEventListener('input', (e) => {
     state.formDirty = true;
+    const target = e.target;
+    if (target instanceof HTMLElement && target.id.startsWith('field-')) {
+      setFieldValidationError(target.id.slice(6), null);
+    }
   });
-  stampForm.addEventListener('change', () => {
+  stampForm.addEventListener('change', (e) => {
     state.formDirty = true;
+    const target = e.target;
+    if (target instanceof HTMLElement && target.id.startsWith('field-')) {
+      setFieldValidationError(target.id.slice(6), null);
+    }
   });
   stampForm.addEventListener('submit', handleFormSubmit);
   const cancelForm = () => {
     state.formDirty = false;
     resetFormImagesState();
+    clearAllFormValidationErrors();
     setActiveView('list');
   };
   $('form-cancel-btn').addEventListener('click', cancelForm);
@@ -2663,6 +3501,56 @@ function bindEvents() {
   $('confirm-ok-btn').addEventListener('click', () => closeConfirm(true, true));
   $('confirm-modal').addEventListener('click', (e) => {
     if (e.target === $('confirm-modal')) closeConfirm(false, true);
+  });
+
+  // Duplicate warning modal
+  $('duplicate-back-btn')?.addEventListener('click', () => closeDuplicateModal({ action: 'edit-back' }, true));
+  $('duplicate-save-anyway-btn')?.addEventListener('click', () =>
+    closeDuplicateModal({ action: 'save-anyway' }, false)
+  );
+  $('duplicate-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('duplicate-modal')) {
+      closeDuplicateModal({ action: 'edit-back' }, true);
+      return;
+    }
+    const actionBtn = /** @type {HTMLElement} */ (e.target).closest('[data-dup-action]');
+    if (!actionBtn) return;
+    const action = actionBtn.getAttribute('data-dup-action');
+    const idx = parseInt(actionBtn.getAttribute('data-dup-index') || '-1', 10);
+    const matched = activeDuplicateMatches[idx];
+    if (!matched || !matched.stamp) return;
+
+    if (action === 'open-existing') {
+      closeDuplicateModal({ action: 'open-existing', stamp: matched.stamp }, false);
+    } else if (action === 'increment-existing') {
+      closeDuplicateModal({ action: 'increment-existing', stamp: matched.stamp }, false);
+    }
+  });
+
+  // Image duplicate / visual similarity modal
+  $('image-duplicate-discard-btn')?.addEventListener('click', () =>
+    closeImageDuplicateModal({ action: 'discard-image' }, true)
+  );
+  $('image-duplicate-keep-btn')?.addEventListener('click', () =>
+    closeImageDuplicateModal({ action: 'keep-image' }, true)
+  );
+  $('image-duplicate-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('image-duplicate-modal')) {
+      closeImageDuplicateModal({ action: 'dismiss' }, true);
+      return;
+    }
+    const actionBtn = /** @type {HTMLElement} */ (e.target).closest('[data-img-dup-action]');
+    if (!actionBtn) return;
+    const action = actionBtn.getAttribute('data-img-dup-action');
+    const idx = parseInt(actionBtn.getAttribute('data-img-dup-index') || '-1', 10);
+    const matched = activeImageDuplicateMatches[idx];
+    if (!matched || !matched.stamp) return;
+
+    if (action === 'open-existing') {
+      closeImageDuplicateModal({ action: 'open-existing', stamp: matched.stamp }, false);
+    } else if (action === 'increment-existing') {
+      closeImageDuplicateModal({ action: 'increment-existing', stamp: matched.stamp }, false);
+    }
   });
 
   // Lightbox
@@ -2849,6 +3737,10 @@ function bindEvents() {
         closeLightbox();
       } else if (topFrame.modalId === 'confirm-modal') {
         closeConfirm(false, true);
+      } else if (topFrame.modalId === 'duplicate-modal') {
+        closeDuplicateModal({ action: 'edit-back' }, true);
+      } else if (topFrame.modalId === 'image-duplicate-modal') {
+        closeImageDuplicateModal({ action: 'dismiss' }, true);
       } else if (topFrame.modalId === 'ios-modal') {
         closeInstallGuideModal();
       } else if (topFrame.modalId === 'detail-modal') {

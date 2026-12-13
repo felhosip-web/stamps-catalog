@@ -7,6 +7,8 @@ const APP_SHELL = [
   './style.css',
   './app.js',
   './pwa-install.js',
+  './stamp-validation.js',
+  './image-similarity.js',
   './db.js',
   './dnd.js',
   './export.js',

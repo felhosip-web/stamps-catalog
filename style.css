@@ -1549,6 +1549,13 @@ body {
   gap: 10px;
 }
 
+.detail-photo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
 .detail-photo-btn {
   padding: 0;
   border: 1px solid var(--border);
@@ -1668,6 +1675,320 @@ body {
 .install-guide-note {
   margin: -6px 0 18px;
   line-height: 1.45;
+}
+
+/* Inline Form Validation */
+.input.is-invalid,
+.select.is-invalid,
+.textarea.is-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+.field-error {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--danger);
+}
+
+/* Duplicate & Similarity Warning Modal */
+.duplicate-dialog-card {
+  max-width: 580px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.duplicate-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.duplicate-severity-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.duplicate-severity-badge.is-exact {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--warn-border));
+  background: color-mix(in srgb, var(--danger) 12%, var(--warn-bg));
+  color: var(--danger);
+}
+
+.duplicate-header .dialog-title {
+  margin: 0;
+}
+
+.duplicate-subtitle {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.duplicate-candidate-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.duplicate-section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.duplicate-candidate-title {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.duplicate-candidate-meta {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.duplicate-match-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(42dvh, 340px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.duplicate-match-card {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.duplicate-match-card.is-exact {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong));
+}
+
+.duplicate-match-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.duplicate-match-id-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.duplicate-match-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.duplicate-match-badge.is-exact {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--warn-border));
+  background: color-mix(in srgb, var(--danger) 10%, var(--warn-bg));
+  color: var(--danger);
+}
+
+.duplicate-match-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.duplicate-match-meta {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+}
+
+.duplicate-match-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.duplicate-reason-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.duplicate-match-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.duplicate-match-actions .btn {
+  flex: 1 1 150px;
+  min-height: 44px;
+  white-space: normal;
+  text-align: center;
+}
+
+.duplicate-overflow-note {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.duplicate-dialog-actions {
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.duplicate-dialog-actions .btn {
+  flex: 1 1 160px;
+  white-space: normal;
+  text-align: center;
+}
+
+/* Compact Hash Index Badges next to Images */
+.photo-hash-index {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.hash-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.hash-chip-key {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.hash-chip-val {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* Image Duplicate / Similarity Modal */
+.image-duplicate-dialog-card {
+  max-width: 640px;
+}
+
+.image-duplicate-candidate-row,
+.image-duplicate-match-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.image-duplicate-thumb-wrap {
+  width: 72px;
+  height: 72px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.image-duplicate-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.image-duplicate-thumb-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 4px;
+}
+
+.image-duplicate-info {
+  flex: 1 1 170px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.image-duplicate-similarity-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
 }
 
 /* Lightbox */
