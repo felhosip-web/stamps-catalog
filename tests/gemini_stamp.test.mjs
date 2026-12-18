@@ -351,7 +351,8 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
     browser = await chromium.launch({ executablePath: CHROMIUM_EXEC, headless: true });
     const context = await browser.newContext({ viewport: { width: 320, height: 740 } });
     const page = await context.newPage();
-    page.on('dialog', (dialog) => dialog.accept('e2e-access-token-32-characters-minimum'));
+    const tokenPrompts = ['wrong-ő-token', 'e2e-access-token-32-characters-minimum'];
+    page.on('dialog', (dialog) => dialog.accept(tokenPrompts.shift() || 'e2e-access-token-32-characters-minimum'));
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
     // No horizontal overflow at 320px on main screen with new AI felismerés button
@@ -389,6 +390,11 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
 
     await page.waitForSelector('#gemini-front-preview:not([hidden])');
     await page.fill('#gemini-hint-input', 'űr');
+    await page.click('#gemini-analyze-btn');
+    await page.waitForFunction(
+      () => document.getElementById('gemini-modal-status')?.textContent?.includes('nem használható HTTP fejlécben')
+    );
+    // An invalid Unicode header value must not be cached; the next attempt prompts again.
     await page.click('#gemini-analyze-btn');
 
     await page.waitForSelector('#gemini-result-panel:not([hidden])');
