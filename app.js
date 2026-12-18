@@ -4296,7 +4296,7 @@ async function runGeminiIdentify() {
       return;
     }
     const candidateToken = enteredToken.trim();
-    if (/[\\u0000-\\u001f\\u007f]/.test(candidateToken) || !/^[A-Za-z0-9_-]{32,256}$/.test(candidateToken)) {
+    if (candidateToken.split('').some((char) => char.charCodeAt(0) <= 0x1f || char.charCodeAt(0) === 0x7f) || !/^[A-Za-z0-9_-]{32,256}$/.test(candidateToken)) {
       geminiAccessToken = '';
       setColnectStatusBanner(statusEl, 'warn', 'A token formátuma hibás. Illessz be a Railway-en beállított teljes, legalább 32 karakteres token értéket.');
       return;
