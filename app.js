@@ -28,12 +28,12 @@ import {
 } from './db.js';
 import { exportCollection, importCollection, validateCsvFileSize } from './export.js';
 import {
-  classifyAndValidateImportFiles,
+  classifyAndValidateCatalogImportFiles,
   classifyOutOfZoneDrop,
   hasDraggedDirectory,
   hasDraggedFiles,
   validateImageUploadFile,
-  validateImportCsvFile,
+  validateImportCatalogFile,
   validateImportZipFile
 } from './dnd.js';
 import {
@@ -3558,23 +3558,24 @@ async function triggerPwaInstall() {
   });
 }
 
-async function runExport({ includeCsv, includeZip }) {
+async function runExport({ includeCsv, includeZip, format = 'belyegtar-csv' }) {
   try {
     showToast('Mentés előkészítése…');
-    const res = await exportCollection({ includeCsv, includeZip });
+    const res = await exportCollection({ includeCsv, includeZip, format });
     updateBackupReminderBanner();
     if (state.activeView === 'settings') {
       renderSettingsView();
     }
 
+    const fmtLabel = res.formatLabel || 'CSV';
     if (includeCsv && includeZip) {
       if (res.imageCount > 0) {
-        showToast(`Mentve: ${res.csvCount} tétel (CSV) és ${res.imageCount} kép (ZIP).`);
+        showToast(`Mentve: ${res.csvCount} tétel (${fmtLabel}) és ${res.imageCount} kép (ZIP).`);
       } else {
-        showToast(`Mentve: ${res.csvCount} tétel (CSV). Kép még nincs a gyűjteményben.`);
+        showToast(`Mentve: ${res.csvCount} tétel (${fmtLabel}). Kép még nincs a gyűjteményben.`);
       }
     } else if (includeCsv) {
-      showToast(`CSV mentve (${res.csvCount} tétel).`);
+      showToast(`${fmtLabel} mentve (${res.csvCount} tétel).`);
     } else {
       showToast(res.imageCount > 0 ? `Képek ZIP mentve (${res.imageCount} kép).` : 'Nincs menthető kép.');
     }
@@ -3618,6 +3619,15 @@ function getEffectiveImportFiles() {
   return { csvFile, zipFile, csvInput, zipInput };
 }
 
+function getShortCatalogLabel(file) {
+  const name = String(file?.name || '').toLowerCase();
+  const type = String(file?.type || '').toLowerCase();
+  if (name.endsWith('.json') || type.includes('json')) return 'JSON';
+  if (name.endsWith('.xml') || type.includes('xml')) return 'XML';
+  if (name.endsWith('.tsv') || type.includes('tab-separated')) return 'TSV';
+  return 'CSV';
+}
+
 function renderImportSelectionSummary() {
   const summaryEl = $('import-selection-summary');
   const textEl = $('import-selection-text');
@@ -3626,7 +3636,8 @@ function renderImportSelectionSummary() {
   const { csvFile, zipFile } = getEffectiveImportFiles();
   const parts = [];
   if (csvFile) {
-    parts.push(`CSV: ${csvFile.name || 'adatok.csv'} (${formatShortFileSize(csvFile.size)})`);
+    const label = getShortCatalogLabel(csvFile);
+    parts.push(`${label}: ${csvFile.name || 'katalogus'} (${formatShortFileSize(csvFile.size)})`);
   }
   if (zipFile) {
     parts.push(`ZIP: ${zipFile.name || 'kepek.zip'} (${formatShortFileSize(zipFile.size)})`);
@@ -3668,7 +3679,7 @@ function applyImportSelection({ csvFile = null, zipFile = null }, { replaceCsv =
   renderImportSelectionSummary();
 
   const added = [];
-  if (csvFile) added.push(`CSV (${csvFile.name || 'adatok.csv'})`);
+  if (csvFile) added.push(`${getShortCatalogLabel(csvFile)} (${csvFile.name || 'katalogus'})`);
   if (zipFile) added.push(`ZIP (${zipFile.name || 'kepek.zip'})`);
   if (added.length > 0) {
     showToast(`Importálásra kijelölve: ${added.join(' + ')}.`);
@@ -3684,14 +3695,14 @@ async function runImport() {
   const { csvFile, zipFile } = getEffectiveImportFiles();
 
   if (!csvFile && !zipFile) {
-    showToast('Válassz legalább egy CSV vagy egy ZIP fájlt!');
+    showToast('Válassz legalább egy katalógusfájlt (CSV/TSV/JSON/XML) vagy egy ZIP fájlt!');
     return;
   }
 
   try {
     validateCsvFileSize(csvFile);
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'A CSV fájl túl nagy.');
+    showToast(err instanceof Error ? err.message : 'A katalógusfájl túl nagy.');
     return;
   }
 
@@ -3722,7 +3733,8 @@ async function runImport() {
     clearImportSelection();
     await reloadCatalogData();
     if (state.activeView === 'settings') renderSettingsView();
-    showToast(`Import kész: ${result.importedCount} tétel, ${result.imageCount} kép.`);
+    const fmtInfo = result.detectedFormatLabel ? ` (${result.detectedFormatLabel})` : '';
+    showToast(`Import kész${fmtInfo}: ${result.importedCount} tétel, ${result.imageCount} kép.`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Sikertelen importálás.');
   } finally {
@@ -4099,6 +4111,11 @@ function bindEvents() {
   $('export-all-btn').addEventListener('click', () => runExport({ includeCsv: true, includeZip: true }));
   $('export-csv-btn').addEventListener('click', () => runExport({ includeCsv: true, includeZip: false }));
   $('export-zip-btn').addEventListener('click', () => runExport({ includeCsv: false, includeZip: true }));
+  $('export-format-btn')?.addEventListener('click', () => {
+    const sel = /** @type {HTMLSelectElement | null} */ ($('export-format-select'));
+    const format = sel ? sel.value : 'belyegtar-csv';
+    runExport({ includeCsv: true, includeZip: false, format });
+  });
   $('import-run-btn').addEventListener('click', runImport);
   $('import-clear-btn')?.addEventListener('click', clearImportSelection);
 
@@ -4111,14 +4128,14 @@ function bindEvents() {
       return;
     }
     try {
-      await validateImportCsvFile(file);
+      await validateImportCatalogFile(file);
       state.importCsvFile = file;
       renderImportSelectionSummary();
     } catch (err) {
       state.importCsvFile = null;
       input.value = '';
       renderImportSelectionSummary();
-      showToast(err instanceof Error ? err.message : 'Érvénytelen CSV fájl.');
+      showToast(err instanceof Error ? err.message : 'Érvénytelen katalógus adatfájl.');
     }
   });
 
@@ -4491,7 +4508,7 @@ function bindDesktopDragAndDrop() {
       } else if (kind === 'image') {
         showToast('Kép feltöltéséhez nyiss meg egy bélyeget szerkesztésre, vagy hozz létre új tételt.');
       } else {
-        showToast('Nem támogatott fájl. Képeket az űrlapon, CSV/ZIP mentést a Beállításokban tölthetsz fel.');
+        showToast('Nem támogatott fájl. Képeket az űrlapon, katalógusmentést (CSV/TSV/JSON/XML/ZIP) a Beállításokban tölthetsz fel.');
       }
       return;
     }
@@ -4514,7 +4531,7 @@ function bindDesktopDragAndDrop() {
       }
       const slot = zoneType === 'import-csv' ? 'csv' : zoneType === 'import-zip' ? 'zip' : 'package';
       try {
-        const classified = await classifyAndValidateImportFiles(files, slot);
+        const classified = await classifyAndValidateCatalogImportFiles(files, slot);
         applyImportSelection(classified, {
           replaceCsv: slot === 'csv' || Boolean(classified.csvFile),
           replaceZip: slot === 'zip' || Boolean(classified.zipFile)

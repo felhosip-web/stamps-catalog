@@ -464,7 +464,7 @@
             <article class="settings-card">
               <h2 class="card-heading">Exportálás (biztonsági mentés)</h2>
               <p class="helper-text">
-                A CSV fájl UTF-8 BOM kódolással és pontosvesszővel készül (Excel/LibreOffice-kompatibilis), és tartalmazza az <code class="inline-code">id</code> valamint az <code class="inline-code">uuid</code> mezőt is. A képek ZIP archívumban, azonosító szerinti fájlnévvel (<code class="inline-code">B0001.jpg</code>, hátoldal: <code class="inline-code">B0001_h.jpg</code>) kerülnek mentésre.
+                Az alapértelmezett Bélyegtár CSV UTF-8 BOM kódolással és pontosvesszővel készül (Excel/LibreOffice-kompatibilis). További szabványos katalógusformátumok: Colnect / nemzetközi vesszős CSV, strukturált JSON (<code class="inline-code">.json</code>) és cserélhető XML (<code class="inline-code">.xml</code>). A képek ZIP archívumban, azonosító szerinti fájlnévvel (<code class="inline-code">B0001.jpg</code>, hátoldal: <code class="inline-code">B0001_h.jpg</code>) kerülnek mentésre.
               </p>
               <p id="last-export-status" class="status-line"></p>
               <div class="reminder-setting-row">
@@ -487,12 +487,26 @@
                   Csak képek ZIP
                 </button>
               </div>
+              <div class="export-format-row">
+                <div class="form-field">
+                  <label for="export-format-select" class="field-label">Szabványos katalógus formátum</label>
+                  <select id="export-format-select" class="select">
+                    <option value="belyegtar-csv">Bélyegtár CSV (pontosvessző, Excel)</option>
+                    <option value="colnect-csv">Colnect / Nemzetközi CSV (vessző)</option>
+                    <option value="json">JSON katalógus (.json)</option>
+                    <option value="xml">XML katalógus (.xml)</option>
+                  </select>
+                </div>
+                <button type="button" id="export-format-btn" class="btn btn-secondary">
+                  Exportálás
+                </button>
+              </div>
             </article>
 
             <article class="settings-card">
               <h2 class="card-heading">Importálás (visszatöltés)</h2>
               <p class="helper-text">
-                Válaszd ki a korábban mentett CSV fájlt és opcionálisan a képeket tartalmazó ZIP archívumot.
+                Válassz ki egy Bélyegtár vagy Colnect/nemzetközi CSV, TSV, JSON (<code class="inline-code">.json</code>) vagy XML (<code class="inline-code">.xml</code>) katalógusfájlt és opcionálisan a képeket tartalmazó ZIP archívumot. A formátum és a gyakori nemzetközi állapotkódok (pl. MNH, MH, Used) automatikusan felismerésre kerülnek.
               </p>
               <div id="import-dropzone" class="import-dropzone" data-dropzone="import-package">
                 <div class="desktop-import-drop-banner" aria-hidden="true">
@@ -502,14 +516,19 @@
                     <line x1="12" y1="3" x2="12" y2="15" />
                   </svg>
                   <div class="drop-banner-copy">
-                    <strong>Húzd ide a CSV és/vagy ZIP mentési fájlt</strong>
-                    <span>Legfeljebb 1 CSV (max. 10 MB) és 1 ZIP (max. 100 MB) egyszerre is behúzható.</span>
+                    <strong>Húzd ide a katalógusfájlt (CSV/TSV/JSON/XML) és/vagy ZIP mentést</strong>
+                    <span>Legfeljebb 1 adatfájl (max. 10 MB) és 1 ZIP (max. 100 MB) egyszerre is behúzható.</span>
                   </div>
                 </div>
                 <div class="import-inputs">
                   <label id="import-csv-box" class="file-picker-box" data-dropzone="import-csv">
-                    <span class="field-label">CSV adatfájl</span>
-                    <input type="file" id="import-csv-input" accept=".csv,text/csv" class="file-input" />
+                    <span class="field-label">Katalógus adatfájl (CSV, TSV, JSON, XML)</span>
+                    <input
+                      type="file"
+                      id="import-csv-input"
+                      accept=".csv,.tsv,.json,.xml,text/csv,text/tab-separated-values,application/json,application/xml,text/xml"
+                      class="file-input"
+                    />
                   </label>
                   <label id="import-zip-box" class="file-picker-box" data-dropzone="import-zip">
                     <span class="field-label">Képek ZIP archívum (opcionális)</span>

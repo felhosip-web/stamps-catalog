@@ -15,6 +15,18 @@ const ALLOWED_CSV_MIMES = new Set([
   'application/vnd.ms-excel',
   'text/plain'
 ]);
+const ALLOWED_CATALOG_EXTS = new Set(['csv', 'tsv', 'json', 'xml']);
+const ALLOWED_CATALOG_MIMES = new Set([
+  'text/csv',
+  'application/csv',
+  'application/vnd.ms-excel',
+  'text/tab-separated-values',
+  'text/plain',
+  'application/json',
+  'text/json',
+  'application/xml',
+  'text/xml'
+]);
 const ALLOWED_ZIP_MIMES = new Set([
   'application/zip',
   'application/x-zip-compressed',
@@ -211,6 +223,54 @@ export async function validateImportCsvFile(file) {
 }
 
 /**
+ * Validates any supported stamp catalog data file (.csv, .tsv, .json, .xml)
+ * before passing it to importCollection().
+ * @param {File | Blob | null | undefined} file
+ * @returns {Promise<'csv' | 'tsv' | 'json' | 'xml'>}
+ */
+export async function validateImportCatalogFile(file) {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('Érvénytelen katalógus adatfájl.');
+  }
+  if (typeof file.size === 'number' && file.size <= 0) {
+    throw new Error('A kiválasztott katalógusfájl üres (0 bájt).');
+  }
+  validateCsvFileSize(file, MAX_CSV_IMPORT_BYTES);
+
+  const fileName = 'name' in file && typeof file.name === 'string' ? file.name : '';
+  const ext = getFileExtension(fileName);
+  const declaredMime = normalizeMimeType('type' in file ? file.type : '');
+
+  if (ext && !ALLOWED_CATALOG_EXTS.has(ext)) {
+    throw new Error('Csak .csv, .tsv, .json vagy .xml katalógusfájl adható meg.');
+  }
+  if (!ext && declaredMime && !ALLOWED_CATALOG_MIMES.has(declaredMime)) {
+    throw new Error('Csak érvényes CSV, TSV, JSON vagy XML katalógusfájl adható meg.');
+  }
+  if (declaredMime && !ALLOWED_CATALOG_MIMES.has(declaredMime)) {
+    throw new Error('A kiválasztott fájl MIME-típusa nem támogatott katalógus importáláshoz.');
+  }
+
+  const headerBytes = await readLeadingBytes(file, CSV_HEADER_SAMPLE_BYTES);
+  if (headerBytes.length === 0) {
+    throw new Error('A kiválasztott katalógusfájl üres.');
+  }
+  if (hasZipMagicBytes(headerBytes) || detectExportImageMime(headerBytes)) {
+    throw new Error('A katalógusfájl bináris (ZIP vagy kép) tartalmú, ezért elutasítva.');
+  }
+  for (let i = 0; i < headerBytes.length; i++) {
+    if (headerBytes[i] === 0x00) {
+      throw new Error('A katalógusfájl bináris NUL bájtokat tartalmaz, nem érvényes UTF-8 szövegfájl.');
+    }
+  }
+
+  if (ext === 'json' || declaredMime.includes('json')) return 'json';
+  if (ext === 'xml' || declaredMime.includes('xml')) return 'xml';
+  if (ext === 'tsv' || declaredMime === 'text/tab-separated-values') return 'tsv';
+  return 'csv';
+}
+
+/**
  * Validates a ZIP backup archive before passing it to importCollection() / zip-worker.js.
  * @param {File | Blob | null | undefined} file
  * @returns {Promise<void>}
@@ -318,6 +378,71 @@ export async function classifyAndValidateImportFiles(fileList, targetSlot = 'pac
 }
 
 /**
+ * Classifies and validates dropped catalog files (.csv, .tsv, .json, .xml) and optional .zip archive
+ * for the Settings import workflow.
+ * @param {FileList | File[] | null | undefined} fileList
+ * @param {'package' | 'csv' | 'zip'} [targetSlot]
+ * @returns {Promise<{ csvFile: File | null, zipFile: File | null }>}
+ */
+export async function classifyAndValidateCatalogImportFiles(fileList, targetSlot = 'package') {
+  const files = fileList ? Array.from(fileList) : [];
+  if (files.length === 0) {
+    throw new Error('Nem érkezett feldolgozható fájl.');
+  }
+
+  if (targetSlot === 'csv') {
+    if (files.length > 1) {
+      throw new Error('Az adatfájl mezőbe egyszerre csak egy katalógusfájl húzható.');
+    }
+    await validateImportCatalogFile(files[0]);
+    return { csvFile: files[0], zipFile: null };
+  }
+
+  if (targetSlot === 'zip') {
+    if (files.length > 1) {
+      throw new Error('A ZIP mezőbe egyszerre csak egy ZIP archívum húzható.');
+    }
+    await validateImportZipFile(files[0]);
+    return { csvFile: null, zipFile: files[0] };
+  }
+
+  if (files.length > 2) {
+    throw new Error('Egyszerre legfeljebb egy katalógus adatfájl (CSV/TSV/JSON/XML) és egy ZIP fájl húzható be.');
+  }
+
+  /** @type {File | null} */
+  let csvFile = null;
+  /** @type {File | null} */
+  let zipFile = null;
+
+  for (const file of files) {
+    const ext = getFileExtension(file && 'name' in file ? file.name : '');
+    const mime = normalizeMimeType(file && 'type' in file ? file.type : '');
+    const looksCatalog = ALLOWED_CATALOG_EXTS.has(ext) || (!ext && ALLOWED_CATALOG_MIMES.has(mime));
+    const looksZip = ext === 'zip' || (!ext && ALLOWED_ZIP_MIMES.has(mime));
+
+    if (looksCatalog && !looksZip) {
+      if (csvFile) {
+        throw new Error('Egyszerre legfeljebb egy katalógus adatfájl választható ki.');
+      }
+      csvFile = file;
+    } else if (looksZip && !looksCatalog) {
+      if (zipFile) {
+        throw new Error('Egyszerre legfeljebb egy ZIP archívum választható ki.');
+      }
+      zipFile = file;
+    } else {
+      throw new Error('Csak .csv, .tsv, .json, .xml adatfájl és .zip képarchívum húzható az importáló mezőbe.');
+    }
+  }
+
+  if (csvFile) await validateImportCatalogFile(csvFile);
+  if (zipFile) await validateImportZipFile(zipFile);
+
+  return { csvFile, zipFile };
+}
+
+/**
  * Classifies a file dropped outside an active dropzone so the user gets
  * contextual guidance without triggering any automatic database mutation.
  * @param {FileList | File[] | null | undefined} fileList
@@ -330,9 +455,9 @@ export function classifyOutOfZoneDrop(fileList) {
   const hasImportExt = files.some((f) => {
     const ext = getFileExtension(f && 'name' in f ? f.name : '');
     const mime = normalizeMimeType(f && 'type' in f ? f.type : '');
-    const isCsv = ext === 'csv' || (!ext && ALLOWED_CSV_MIMES.has(mime));
+    const isCatalog = ALLOWED_CATALOG_EXTS.has(ext) || (!ext && ALLOWED_CATALOG_MIMES.has(mime));
     const isZip = ext === 'zip' || (!ext && ALLOWED_ZIP_MIMES.has(mime));
-    return isCsv || isZip;
+    return isCatalog || isZip;
   });
   if (hasImportExt) return 'import';
 

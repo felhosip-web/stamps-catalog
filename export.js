@@ -1,13 +1,34 @@
 import * as fflateNamespace from 'fflate';
 import { zipSync } from 'fflate';
 import {
+  CATALOG_FORMATS,
+  buildColnectCsvContent,
+  buildJsonCatalogContent,
+  buildXmlCatalogContent,
+  detectCatalogFormat,
+  escapeDelimitedCell,
+  exceedsUtf8ByteCap,
+  parseCatalogText,
+  parseDelimitedRows,
+  parseDelimitedStampRecords,
+  sortStampsForExport
+} from './catalog-formats.js';
+import {
   getAllImages,
   getAllStamps,
   importBatchInTransaction,
   isValidStampId,
-  parseIdSequence,
   recordExportSuccess
 } from './db.js';
+
+export {
+  CATALOG_FORMATS,
+  buildColnectCsvContent,
+  buildJsonCatalogContent,
+  buildXmlCatalogContent,
+  detectCatalogFormat,
+  parseCatalogText
+};
 
 /**
  * Returns the locally bundled fflate module (zero external CDN requests).
@@ -39,32 +60,11 @@ const CSV_HEADERS = [
 const FORMULA_TRIGGER_PATTERN = /^[\s\u0000-\u001F\u007F-\u009F\u200B-\u200D\u2060\uFEFF]*[=+\-@\t\r]/;
 
 export function escapeCsvCell(value) {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  const isFormulaRisk = FORMULA_TRIGGER_PATTERN.test(str);
-  const neutralized = isFormulaRisk ? `'${str}` : str;
-
-  if (
-    isFormulaRisk ||
-    neutralized.includes(';') ||
-    neutralized.includes(',') ||
-    neutralized.includes('"') ||
-    neutralized.includes('\n') ||
-    neutralized.includes('\r') ||
-    neutralized.includes('\t')
-  ) {
-    return `"${neutralized.replace(/"/g, '""')}"`;
-  }
-  return neutralized;
+  return escapeDelimitedCell(value, ';');
 }
 
 export function buildCsvContent(stamps) {
-  const sorted = [...stamps].sort((a, b) => {
-    const na = parseIdSequence(a.id);
-    const nb = parseIdSequence(b.id);
-    if (na && nb && na !== nb) return na - nb;
-    return String(a.id).localeCompare(String(b.id), 'hu');
-  });
+  const sorted = sortStampsForExport(stamps);
 
   const rows = [CSV_HEADERS.join(';')];
   for (const s of sorted) {
@@ -125,6 +125,39 @@ export async function exportCsvBlob() {
   const csvString = buildCsvContent(stamps);
   const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
   return { blob, count: stamps.length };
+}
+
+/**
+ * Generates a catalog export Blob in any supported standard format.
+ * @param {'belyegtar-csv' | 'colnect-csv' | 'json' | 'xml'} [format]
+ */
+export async function exportCatalogBlob(format = 'belyegtar-csv') {
+  const meta = Object.hasOwn(CATALOG_FORMATS, format)
+    ? CATALOG_FORMATS[format]
+    : CATALOG_FORMATS['belyegtar-csv'];
+  const stamps = await getAllStamps();
+  const dateTag = formatDateStamp();
+  let content = '';
+
+  if (meta.id === 'colnect-csv') {
+    content = buildColnectCsvContent(stamps);
+  } else if (meta.id === 'json') {
+    content = buildJsonCatalogContent(stamps);
+  } else if (meta.id === 'xml') {
+    content = buildXmlCatalogContent(stamps);
+  } else {
+    content = buildCsvContent(stamps);
+  }
+
+  const blob = new Blob([content], { type: meta.mimeType });
+  const filename = `${meta.filenamePrefix}_${dateTag}.${meta.extension}`;
+  return {
+    blob,
+    count: stamps.length,
+    format: meta.id,
+    formatLabel: meta.shortLabel,
+    filename
+  };
 }
 
 const EXPORT_IMAGE_MAGIC_BYTES = 12;
@@ -345,25 +378,35 @@ export async function exportImagesZipBlob() {
 }
 
 /**
- * Exports CSV and (if images exist) ZIP archive, updating backup reminder metadata.
- * Returns summary and object URLs if user wants manual re-click on strict mobile browsers.
+ * Exports catalog data (CSV by default, or Colnect CSV / JSON / XML) and/or ZIP image archive,
+ * updating backup reminder metadata.
  */
-export async function exportCollection({ includeCsv = true, includeZip = true } = {}) {
+export async function exportCollection({
+  includeCsv = true,
+  includeZip = true,
+  format = 'belyegtar-csv'
+} = {}) {
   const dateTag = formatDateStamp();
+  const resolvedMeta = Object.hasOwn(CATALOG_FORMATS, format)
+    ? CATALOG_FORMATS[format]
+    : CATALOG_FORMATS['belyegtar-csv'];
   const results = {
     csvCount: 0,
     imageCount: 0,
-    csvFilename: `belyeggyujtemeny_${dateTag}.csv`,
+    format: resolvedMeta.id,
+    formatLabel: resolvedMeta.shortLabel,
+    csvFilename: `${resolvedMeta.filenamePrefix}_${dateTag}.${resolvedMeta.extension}`,
     zipFilename: `belyeggyujtemeny_kepek_${dateTag}.zip`,
     csvBlob: /** @type {Blob|null} */ (null),
     zipBlob: /** @type {Blob|null} */ (null)
   };
 
   if (includeCsv) {
-    const csvRes = await exportCsvBlob();
-    results.csvCount = csvRes.count;
-    results.csvBlob = csvRes.blob;
-    triggerDownload(csvRes.blob, results.csvFilename);
+    const dataRes = await exportCatalogBlob(resolvedMeta.id);
+    results.csvCount = dataRes.count;
+    results.csvBlob = dataRes.blob;
+    results.csvFilename = dataRes.filename;
+    triggerDownload(dataRes.blob, results.csvFilename);
   }
 
   if (includeZip) {
@@ -394,33 +437,12 @@ function formatCsvLimitLabel(bytes) {
   return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MiB`;
 }
 
-function measureUtf8Bytes(text) {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      bytes += 4;
-      i += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
 function exceedsUtf8ByteLimit(text, maxBytes) {
-  if (!Number.isFinite(maxBytes) || maxBytes < 0) return false;
-  if (text.length > maxBytes) return true;
-  if (text.length * 3 <= maxBytes) return false;
-  return measureUtf8Bytes(text) > maxBytes;
+  return exceedsUtf8ByteCap(text, maxBytes);
 }
 
 /**
- * A CSV fájl teljes beolvasása előtt (File.size alapján) ellenőrzi a maximális méretkorlátot.
+ * A CSV/katalógus fájl teljes beolvasása előtt (File.size alapján) ellenőrzi a maximális méretkorlátot.
  * @param {{ size?: number } | null | undefined} csvFile
  * @param {number} [maxBytes]
  */
@@ -433,274 +455,19 @@ export function validateCsvFileSize(csvFile, maxBytes = MAX_CSV_IMPORT_BYTES) {
   }
 }
 
-function detectCsvDelimiter(text) {
-  let inQuotes = false;
-  let semicolonCount = 0;
-  let commaCount = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === '\r' || ch === '\n') {
-      break;
-    } else if (ch === ';') {
-      semicolonCount += 1;
-    } else if (ch === ',') {
-      commaCount += 1;
-    }
-  }
-  return semicolonCount >= commaCount ? ';' : ',';
-}
-
 /**
- * Szigorú állapotgéppel parse-olja a pontosvesszős vagy vesszős CSV szöveget.
+ * Szigorú állapotgéppel parse-olja a pontosvesszős, vesszős vagy tabulátoros CSV/TSV szöveget.
  * Elutasítja a lezáratlan, hibásan escapelt vagy szabálytalan idézőjeles mezőket.
- * Közvetlen hívás esetén alapértelmezett 10 MiB (MAX_CSV_IMPORT_BYTES) méretkorlátot érvényesít
- * (a ZIP-ből kibontott CSV-nél az importCollection a ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES korlátot adja át).
- *
  * @param {string} rawText
  * @param {{ maxBytes?: number }} [options]
  * @returns {string[][]}
  */
 export function parseCsvRows(rawText, options = {}) {
-  if (typeof rawText !== 'string') {
-    throw new Error('Érvénytelen CSV bemenet: szöveges tartalom szükséges.');
-  }
-
-  const maxBytes =
-    options && typeof options.maxBytes === 'number' ? options.maxBytes : MAX_CSV_IMPORT_BYTES;
-  if (Number.isFinite(maxBytes) && exceedsUtf8ByteLimit(rawText, maxBytes)) {
-    throw new Error(
-      `A CSV fájl túl nagy. A megengedett legnagyobb CSV fájlméret ${formatCsvLimitLabel(maxBytes)} (${maxBytes.toLocaleString('hu-HU')} bájt).`
-    );
-  }
-
-  const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
-  if (!text) return [];
-
-  const delimiter = detectCsvDelimiter(text);
-
-  const STATE_FIELD_START = 0;
-  const STATE_UNQUOTED = 1;
-  const STATE_QUOTED = 2;
-  const STATE_AFTER_QUOTE = 3;
-
-  /** @type {string[][]} */
-  const rows = [];
-  /** @type {string[]} */
-  let currentRow = [];
-  let currentVal = '';
-  let state = STATE_FIELD_START;
-  let currentLine = 1;
-  let quotedFieldStartLine = 1;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-
-    if (state === STATE_FIELD_START) {
-      if (ch === '"') {
-        state = STATE_QUOTED;
-        quotedFieldStartLine = currentLine;
-      } else if (ch === delimiter) {
-        currentRow.push(currentVal);
-        currentVal = '';
-      } else if (ch === '\r') {
-        if (text[i + 1] === '\n') i += 1;
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-      } else if (ch === '\n') {
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-      } else {
-        currentVal += ch;
-        state = STATE_UNQUOTED;
-      }
-    } else if (state === STATE_UNQUOTED) {
-      if (ch === '"') {
-        throw new Error(
-          `Hibás CSV idézőjel a(z) ${currentLine}. sorban: nem idézőjeles mező belsejében nem szerepelhet idézőjel.`
-        );
-      } else if (ch === delimiter) {
-        currentRow.push(currentVal);
-        currentVal = '';
-        state = STATE_FIELD_START;
-      } else if (ch === '\r') {
-        if (text[i + 1] === '\n') i += 1;
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-        state = STATE_FIELD_START;
-      } else if (ch === '\n') {
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-        state = STATE_FIELD_START;
-      } else {
-        currentVal += ch;
-      }
-    } else if (state === STATE_QUOTED) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          currentVal += '"';
-          i += 1;
-        } else {
-          state = STATE_AFTER_QUOTE;
-        }
-      } else if (ch === '\r') {
-        if (text[i + 1] === '\n') {
-          currentVal += '\r\n';
-          i += 1;
-        } else {
-          currentVal += '\r';
-        }
-        currentLine += 1;
-      } else if (ch === '\n') {
-        currentVal += '\n';
-        currentLine += 1;
-      } else {
-        currentVal += ch;
-      }
-    } else if (state === STATE_AFTER_QUOTE) {
-      if (ch === delimiter) {
-        currentRow.push(currentVal);
-        currentVal = '';
-        state = STATE_FIELD_START;
-      } else if (ch === '\r') {
-        if (text[i + 1] === '\n') i += 1;
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-        state = STATE_FIELD_START;
-      } else if (ch === '\n') {
-        currentRow.push(currentVal);
-        rows.push(currentRow);
-        currentRow = [];
-        currentVal = '';
-        currentLine += 1;
-        state = STATE_FIELD_START;
-      } else if (ch === '"') {
-        throw new Error(
-          `Hibás CSV idézőjel a(z) ${currentLine}. sorban: a záró idézőjel után közvetlenül nem állhat újabb idézőjel (belső idézőjelhez dupla "" jelet használj).`
-        );
-      } else {
-        throw new Error(
-          `Hibás CSV mezőszerkezet a(z) ${currentLine}. sorban: a záró idézőjel után csak elválasztó vagy sorvég következhet.`
-        );
-      }
-    }
-  }
-
-  if (state === STATE_QUOTED) {
-    throw new Error(
-      `Lezáratlan idézőjeles mező a CSV fájl végén (a mező a(z) ${quotedFieldStartLine}. sorban kezdődött).`
-    );
-  }
-
-  if (currentVal.length > 0 || currentRow.length > 0 || state === STATE_AFTER_QUOTE) {
-    currentRow.push(currentVal);
-    rows.push(currentRow);
-  }
-
-  return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
-}
-
-function normalizeHeader(h) {
-  return String(h || '')
-    .trim()
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-const HEADER_TO_FIELD = Object.freeze(
-  Object.assign(Object.create(null), {
-    id: 'id',
-    uuid: 'uuid',
-    ev: 'ev',
-    year: 'ev',
-    megnevezes: 'megnevezes',
-    nev: 'megnevezes',
-    sorozatneve: 'sorozatNeve',
-    sorozat: 'sorozatNeve',
-    tipus: 'tipus',
-    allapot: 'allapot',
-    db: 'db',
-    darab: 'db',
-    katalogusszam: 'katalogusszam',
-    katalogus: 'katalogusszam',
-    blokksorszam: 'blokkSorszam',
-    hely: 'hely',
-    becsultertek: 'becsultErtek',
-    ertek: 'becsultErtek',
-    megjegyzes: 'megjegyzes',
-    letrehozva: 'letrehozva',
-    modositva: 'modositva',
-    wnsszam: 'wnsSzam',
-    wns: 'wnsSzam',
-    wnsnumber: 'wnsSzam',
-    wnsid: 'wnsSzam',
-    colnectszam: 'colnectSzam',
-    colnect: 'colnectSzam',
-    colnectid: 'colnectSzam',
-    colnectnumber: 'colnectSzam'
-  })
-);
-
-function resolveHeaderField(col) {
-  const normalized = normalizeHeader(col);
-  if (!normalized || !Object.hasOwn(HEADER_TO_FIELD, normalized)) {
-    return null;
-  }
-  return HEADER_TO_FIELD[normalized] || null;
+  return parseDelimitedRows(rawText, options);
 }
 
 export function csvToStampRecords(csvText, options = {}) {
-  const rows = parseCsvRows(csvText, options);
-  if (rows.length < 2) return [];
-
-  const headerFields = rows[0].map((col) => resolveHeaderField(col));
-  const records = [];
-
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    /** @type {Record<string, any>} */
-    const rec = {};
-    for (let c = 0; c < headerFields.length; c++) {
-      const field = headerFields[c];
-      if (!field) continue;
-      rec[field] = row[c] !== undefined ? row[c].trim() : '';
-    }
-    if (!rec.megnevezes && !rec.id && !rec.sorozatNeve) continue;
-    if (rec.id && !isValidStampId(rec.id)) {
-      throw new Error(
-        `Érvénytelen bélyegazonosító a CSV ${i + 1}. sorában ("${rec.id}"). Elvárt formátum: B0001 (vagy hagyd üresen új azonosító generálásához).`
-      );
-    }
-    records.push(rec);
-  }
-
-  return records;
+  return parseDelimitedStampRecords(csvText, options);
 }
 
 /**
@@ -985,6 +752,8 @@ export async function importCollection(
   }
 
   let csvText = '';
+  let detectedFormat = '';
+  let detectedFormatLabel = '';
   /** @type {Record<string, any>[]} */
   let records = [];
 
@@ -993,14 +762,20 @@ export async function importCollection(
     csvText = await csvFile.text();
     if (exceedsUtf8ByteLimit(csvText, MAX_CSV_IMPORT_BYTES)) {
       throw new Error(
-        `A CSV fájl túl nagy. A megengedett legnagyobb CSV fájlméret ${formatCsvLimitLabel(MAX_CSV_IMPORT_BYTES)} (${MAX_CSV_IMPORT_BYTES.toLocaleString('hu-HU')} bájt).`
+        `A CSV/katalógus fájl túl nagy. A megengedett legnagyobb fájlméret ${formatCsvLimitLabel(MAX_CSV_IMPORT_BYTES)} (${MAX_CSV_IMPORT_BYTES.toLocaleString('hu-HU')} bájt).`
       );
     }
     if (signal && signal.aborted) {
       throw new Error('Az importálás meg lett szakítva.');
     }
     if (csvText) {
-      records = csvToStampRecords(csvText, { maxBytes: MAX_CSV_IMPORT_BYTES });
+      const parsed = parseCatalogText(csvText, {
+        filename: typeof csvFile.name === 'string' ? csvFile.name : '',
+        maxBytes: MAX_CSV_IMPORT_BYTES
+      });
+      records = parsed.records;
+      detectedFormat = parsed.format;
+      detectedFormatLabel = parsed.formatLabel;
     }
   }
 
@@ -1018,7 +793,13 @@ export async function importCollection(
     imageMap = extracted.imageMap;
     if (!csvText && extracted.csvFromZip) {
       csvText = extracted.csvFromZip;
-      records = csvToStampRecords(csvText, { maxBytes: ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES });
+      const parsedZipData = parseCatalogText(csvText, {
+        filename: 'archive.csv',
+        maxBytes: ZIP_IMPORT_LIMITS.MAX_ENTRY_BYTES
+      });
+      records = parsedZipData.records;
+      detectedFormat = parsedZipData.format;
+      detectedFormatLabel = parsedZipData.formatLabel;
     }
   }
 
@@ -1049,7 +830,7 @@ export async function importCollection(
     });
   }
 
-  // If ZIP was imported without CSV (or has extra images matching existing uuid/id)
+  // If ZIP was imported without data file (or has extra images matching existing uuid/id)
   for (const [imageKey, imgs] of imageMap.entries()) {
     if (attachedKeys.has(imageKey)) continue;
     items.push({
@@ -1063,5 +844,10 @@ export async function importCollection(
     throw new Error('Nem található feldolgozható bélyegadat vagy kép a kiválasztott fájlokban.');
   }
 
-  return importBatchInTransaction(items, { replaceAll });
+  const txResult = await importBatchInTransaction(items, { replaceAll });
+  return {
+    ...txResult,
+    detectedFormat: detectedFormat || (zipFile ? 'zip' : ''),
+    detectedFormatLabel: detectedFormatLabel || (zipFile ? 'ZIP' : '')
+  };
 }
