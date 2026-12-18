@@ -14,6 +14,12 @@ import {
   sanitizeColnectErrorMessage,
   searchColnectStamps
 } from './colnect-client.js';
+import {
+  getGeminiConfigFromEnv,
+  identifyStampWithGemini,
+  mapGeminiError,
+  sanitizeGeminiErrorMessage
+} from './gemini-stamp.js';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -29,6 +35,7 @@ export interface CreateAppOptions {
   fetchFn?: typeof fetch;
   production?: boolean;
   distDir?: string;
+  geminiClientFactory?: (apiKey: string) => any;
 }
 
 function getQueryString(val: unknown): string {
@@ -345,6 +352,100 @@ export async function createApp(options: CreateAppOptions = {}) {
       clearTimeout(timer);
     }
   });
+
+  app.get('/api/gemini/status', (_req: Request, res: Response) => {
+    const config = getGeminiConfigFromEnv(envSource);
+    res.json({
+      provider: 'gemini',
+      configured: config.configured,
+      model: config.model
+    });
+  });
+
+  const geminiJsonParser = express.json({ limit: '12mb' });
+  app.post(
+    '/api/gemini/identify-stamp',
+    (req: Request, res: Response, next: NextFunction) => {
+      geminiJsonParser(req, res, (err: unknown) => {
+        if (!err) {
+          next();
+          return;
+        }
+        const typedErr = err as { type?: string; status?: number; statusCode?: number };
+        if (typedErr?.type === 'entity.too.large' || typedErr?.status === 413 || typedErr?.statusCode === 413) {
+          res.status(413).json({
+            error: 'A feltöltött képek összesített mérete meghaladja a megengedett határt (12 MB).',
+            code: 'GEMINI_PAYLOAD_TOO_LARGE'
+          });
+          return;
+        }
+        res.status(400).json({
+          error: 'Érvénytelen JSON kérés érkezett.',
+          code: 'GEMINI_BAD_JSON'
+        });
+      });
+    },
+    async (req: Request, res: Response) => {
+      const config = getGeminiConfigFromEnv(envSource);
+      if (!config.configured) {
+        res.status(503).json({
+          error: 'A GEMINI_API_KEY nincs beállítva a szerveren. Add meg a Settings > Secrets panelen.',
+          code: 'GEMINI_NOT_CONFIGURED'
+        });
+        return;
+      }
+
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+      if (!body || !body.frontImage) {
+        res.status(400).json({
+          error: 'Legalább egy előlapi bélyegfotó szükséges a felismeréshez.',
+          code: 'GEMINI_INVALID_IMAGE'
+        });
+        return;
+      }
+
+      try {
+        const output = await identifyStampWithGemini({
+          frontImage: body.frontImage as { dataBase64?: unknown; mimeType?: unknown },
+          backImage: (body.backImage as { dataBase64?: unknown; mimeType?: unknown } | null | undefined) || null,
+          hint: body.hint,
+          env: envSource,
+          clientFactory: options.geminiClientFactory
+        });
+        res.json({
+          ok: true,
+          model: output.model,
+          hasBackImage: output.hasBackImage,
+          result: output.result,
+          rawJson: output.rawJson
+        });
+      } catch (err) {
+        const typedErr = err as { code?: string };
+        if (typedErr?.code === 'GEMINI_NOT_CONFIGURED') {
+          res.status(503).json({
+            error: 'A GEMINI_API_KEY nincs beállítva a szerveren. Add meg a Settings > Secrets panelen.',
+            code: 'GEMINI_NOT_CONFIGURED'
+          });
+          return;
+        }
+        const safeMsg = sanitizeGeminiErrorMessage(err, config.apiKey);
+        if (/Hiányzó|tartalma üres|érvénytelen base64|üres bináris|6 MB határt|nem támogatott képformátum|MIME-típusa nem egyezik/i.test(safeMsg)) {
+          res.status(400).json({
+            error: safeMsg,
+            code: 'GEMINI_INVALID_IMAGE'
+          });
+          return;
+        }
+        const mapped = mapGeminiError(err, config.apiKey);
+        res.status(mapped.status).json({
+          error: mapped.message,
+          code: mapped.code
+        });
+      }
+    }
+  );
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API végpont nem található.' });

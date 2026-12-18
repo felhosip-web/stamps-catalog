@@ -59,6 +59,13 @@
             </button>
             <button
               type="button"
+              id="top-ai-scan-btn"
+              class="btn btn-secondary btn-compact"
+            >
+              AI felismerés
+            </button>
+            <button
+              type="button"
               id="top-new-btn"
               class="btn btn-primary btn-compact"
             >
@@ -208,7 +215,16 @@
 
           <form id="stamp-form" class="stamp-form" novalidate>
             <div class="form-card">
-              <h2 class="card-heading">Fényképek</h2>
+              <div class="card-heading-row">
+                <h2 class="card-heading">Fényképek</h2>
+                <button
+                  type="button"
+                  id="form-gemini-identify-btn"
+                  class="btn btn-secondary btn-compact"
+                >
+                  AI felismerés fotóból
+                </button>
+              </div>
               <p class="helper-text">A képek mentés előtt automatikusan legfeljebb 800 px hosszabb oldalra és JPEG formátumba méreteződnek.</p>
               <p class="helper-text desktop-drop-hint">Asztali gépen JPEG, PNG, GIF vagy WebP képfájlt közvetlenül az Előlap vagy a Hátoldal mezőbe is húzhatsz.</p>
 
@@ -727,6 +743,137 @@
             <p class="settings-about-line">Minden jog fenntartva.</p>
           </footer>
         </section>
+
+        <section id="view-atlas" class="view" aria-labelledby="heading-atlas" hidden>
+          <div class="section-header atlas-section-header">
+            <div>
+              <h1 id="heading-atlas" class="page-title">Atlasz és időrend</h1>
+              <p id="atlas-subtitle" class="page-subtitle" aria-live="polite">
+                Földrajzi régiók, kiadási országok és korszakok szerint
+              </p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Atlasz csoportosítás">
+              <button
+                type="button"
+                id="atlas-group-regions-btn"
+                class="segmented-btn is-active"
+                role="tab"
+                aria-selected="true"
+                data-atlas-group="regions"
+              >
+                Régiók
+              </button>
+              <button
+                type="button"
+                id="atlas-group-countries-btn"
+                class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                data-atlas-group="countries"
+              >
+                Országok
+              </button>
+              <button
+                type="button"
+                id="atlas-group-timeline-btn"
+                class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                data-atlas-group="timeline"
+              >
+                Időrend
+              </button>
+            </div>
+          </div>
+
+          <div id="atlas-kpis" class="kpi-grid atlas-kpis"></div>
+
+          <div class="atlas-map-panel">
+            <div class="atlas-map-header">
+              <div>
+                <h2 class="card-heading">Földrajzi eloszlás</h2>
+                <p id="atlas-map-caption" class="muted-text atlas-map-caption">
+                  Kattints egy régióra a térképen vagy az alábbi listában a szűréshez.
+                </p>
+              </div>
+              <button type="button" id="atlas-reset-region-btn" class="btn btn-secondary btn-compact" hidden>
+                Összes régió
+              </button>
+            </div>
+            <div id="atlas-map-container" class="atlas-map-canvas" role="region" aria-label="Interaktív világtérkép régiók szerint"></div>
+            <div id="atlas-region-strip" class="atlas-region-strip" aria-label="Régiók gyorsválasztója"></div>
+          </div>
+
+          <div class="atlas-timeline-panel">
+            <div class="atlas-map-header">
+              <div>
+                <h2 class="card-heading">Időrendi eloszlás</h2>
+                <p class="muted-text atlas-map-caption">
+                  Évtizedek szerinti bontás — kattints egy sávra az adott korszak kiemeléséhez.
+                </p>
+              </div>
+              <button type="button" id="atlas-reset-decade-btn" class="btn btn-secondary btn-compact" hidden>
+                Minden korszak
+              </button>
+            </div>
+            <div id="atlas-timeline-bars" class="atlas-timeline-bars" aria-label="Időrendi évtized sávok"></div>
+          </div>
+
+          <div class="atlas-toolbar" role="search" aria-label="Atlasz szűrők">
+            <div class="search-wrap atlas-search-wrap">
+              <label for="atlas-search-input" class="sr-only">Keresés az atlaszban</label>
+              <input
+                type="search"
+                id="atlas-search-input"
+                class="input search-input"
+                placeholder="Ország, régió, év, megnevezés vagy WNS…"
+                autocomplete="off"
+              />
+              <button type="button" id="atlas-search-clear-btn" class="icon-clear-btn" aria-label="Keresés törlése" hidden>×</button>
+            </div>
+            <div class="atlas-select-row">
+              <select id="atlas-decade-select" class="select" aria-label="Időszak szűrő">
+                <option value="">Minden korszak</option>
+              </select>
+              <select id="atlas-sort-select" class="select" aria-label="Kártyák rendezése">
+                <option value="count-desc">Tételek száma szerint</option>
+                <option value="timeline-asc">Időrend (legrégebbi elöl)</option>
+                <option value="timeline-desc">Időrend (legújabb elöl)</option>
+                <option value="name-asc">Név szerint (A–Z)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="atlas-drilldown" class="atlas-drilldown" hidden>
+            <div class="atlas-drilldown-header">
+              <div>
+                <p id="atlas-drilldown-kicker" class="atlas-card-kicker"></p>
+                <h2 id="atlas-drilldown-title" class="card-heading"></h2>
+              </div>
+              <button type="button" id="atlas-drilldown-close-btn" class="btn btn-secondary btn-compact">
+                ← Vissza a kártyákhoz
+              </button>
+            </div>
+            <div id="atlas-drilldown-list" class="atlas-stamp-grid"></div>
+          </div>
+
+          <div id="atlas-cards-grid" class="atlas-cards-grid"></div>
+
+          <div id="atlas-empty-state" class="empty-state" hidden>
+            <h2 id="atlas-empty-title" class="empty-title">Nincs megjeleníthető bélyeg</h2>
+            <p id="atlas-empty-desc" class="empty-desc">
+              Adj hozzá bélyegeket a gyűjteményhez, vagy módosítsd a kiválasztott régió- és időszakszűrőket.
+            </p>
+            <div class="empty-actions">
+              <button type="button" id="atlas-empty-reset-btn" class="btn btn-secondary" hidden>Szűrők törlése</button>
+              <button type="button" id="atlas-empty-add-btn" class="btn btn-primary">+ Új bélyeg felvétele</button>
+            </div>
+          </div>
+
+          <p class="helper-text atlas-footnote">
+            Az ország- és régióbesorolás automatikusan történik a Megjegyzésben szereplő <em>Ország:</em> sor, a WNS kód előtagja (pl. HU, DE, FR) és a megnevezés alapján.
+          </p>
+        </section>
       </main>
 
       <nav class="bottom-nav" aria-label="Fő navigáció">
@@ -749,6 +896,15 @@
             <path d="M4 19V5M9 19v-6M14 19V9M19 19v-9" />
           </svg>
           <span>Összesítő</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="atlas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M3 12h18" />
+            <path d="M12 3a14 14 0 0 1 0 18" />
+            <path d="M12 3a14 14 0 0 0 0 18" />
+          </svg>
+          <span>Atlasz</span>
         </button>
         <button type="button" class="nav-btn" data-nav="settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -941,6 +1097,122 @@
           <button type="button" id="colnect-load-more-btn" class="btn btn-secondary">
             További találatok betöltése
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Gemini Structured Outputs Stamp Recognition Modal -->
+    <div
+      id="gemini-identify-modal"
+      class="modal-backdrop modal-center"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="gemini-identify-title"
+      hidden
+    >
+      <div class="dialog-card gemini-dialog-card">
+        <div class="modal-header gemini-modal-header">
+          <div>
+            <h2 id="gemini-identify-title" class="dialog-title">Bélyeg felismerése (Gemini AI)</h2>
+            <p class="muted-text gemini-modal-subtitle">
+              Kép alapú elemzés strukturált JSON válasszal — előlap és opcionális hátoldal alapján.
+            </p>
+          </div>
+          <button type="button" id="gemini-close-btn" class="icon-close-btn" aria-label="Bezárás">×</button>
+        </div>
+
+        <div id="gemini-modal-status" class="colnect-status-banner" aria-live="polite" hidden></div>
+        <p id="gemini-source-note" class="helper-text gemini-source-note" hidden></p>
+
+        <div class="gemini-photo-grid">
+          <div class="gemini-photo-box">
+            <div class="gemini-photo-box-header">
+              <span class="field-label">Előlap fotó *</span>
+              <span id="gemini-front-meta" class="muted-meta"></span>
+            </div>
+            <div class="gemini-preview-frame">
+              <img id="gemini-front-preview" class="gemini-preview-img" alt="Előlap előnézet az AI felismeréshez" hidden />
+              <span id="gemini-front-empty" class="photo-placeholder">Nincs kiválasztott kép</span>
+            </div>
+            <div class="gemini-photo-actions">
+              <label class="btn btn-secondary btn-compact photo-trigger-btn">
+                <span>Fotó / Fájl</span>
+                <input type="file" id="gemini-front-input" accept="image/jpeg,image/png,image/webp,image/gif" class="sr-only" />
+              </label>
+              <button type="button" id="gemini-front-clear-btn" class="btn btn-ghost btn-compact btn-danger-text" hidden>
+                Törlés
+              </button>
+            </div>
+          </div>
+
+          <div class="gemini-photo-box">
+            <div class="gemini-photo-box-header">
+              <span class="field-label">Hátoldal (opcionális)</span>
+              <span id="gemini-back-meta" class="muted-meta"></span>
+            </div>
+            <div class="gemini-preview-frame">
+              <img id="gemini-back-preview" class="gemini-preview-img" alt="Hátoldal előnézet az AI felismeréshez" hidden />
+              <span id="gemini-back-empty" class="photo-placeholder">Opcionális</span>
+            </div>
+            <div class="gemini-photo-actions">
+              <label class="btn btn-secondary btn-compact photo-trigger-btn">
+                <span>Fotó / Fájl</span>
+                <input type="file" id="gemini-back-input" accept="image/jpeg,image/png,image/webp,image/gif" class="sr-only" />
+              </label>
+              <button type="button" id="gemini-back-clear-btn" class="btn btn-ghost btn-compact btn-danger-text" hidden>
+                Törlés
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="gemini-hint-input" class="field-label">Kiegészítő támpont (opcionális)</label>
+          <input
+            type="text"
+            id="gemini-hint-input"
+            class="input"
+            maxlength="240"
+            placeholder="pl. 1950-es évek, magyar légiposta, vízjel látszik…"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="gemini-analyze-row">
+          <button type="button" id="gemini-analyze-btn" class="btn btn-primary">
+            Felismerés indítása
+          </button>
+        </div>
+
+        <div id="gemini-result-panel" class="gemini-result-card" hidden>
+          <div class="gemini-result-head">
+            <div class="gemini-result-title-wrap">
+              <h3 id="gemini-res-title" class="gemini-result-title"></h3>
+              <span id="gemini-res-model" class="muted-meta mono-id"></span>
+            </div>
+            <span id="gemini-confidence-badge" class="gemini-confidence-badge"></span>
+          </div>
+
+          <dl id="gemini-result-grid" class="gemini-result-grid"></dl>
+
+          <div id="gemini-uncertainties-wrap" class="gemini-uncertainties" hidden>
+            <strong class="gemini-uncertainties-title">Bizonytalanságok / ellenőrizendő:</strong>
+            <ul id="gemini-uncertainties-list" class="gemini-uncertainties-list"></ul>
+          </div>
+
+          <div class="gemini-result-actions">
+            <button type="button" id="gemini-apply-btn" class="btn btn-primary">
+              Adatok átvétele az űrlapra
+            </button>
+            <button type="button" id="gemini-copy-json-btn" class="btn btn-secondary">
+              JSON másolása
+            </button>
+          </div>
+
+          <details class="gemini-json-details">
+            <summary class="gemini-json-summary">Strukturált JSON válasz</summary>
+            <pre id="gemini-raw-json" class="gemini-json-pre"></pre>
+          </details>
         </div>
       </div>
     </div>

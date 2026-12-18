@@ -7,6 +7,7 @@ import {
   fetchDirectModifiedPage,
   findPotentialDuplicateImages,
   findPotentialDuplicateStamps,
+  getAtlasStampSummaries,
   getCollectionSummary,
   getFilterFacets,
   getImagesForStamp,
@@ -59,6 +60,14 @@ import {
   normalizeColnectNumberInput,
   validateStampFormInput
 } from './stamp-validation.js';
+import {
+  ATLAS_REGIONS,
+  WORLD_ATLAS_REGION_SHAPES,
+  buildAtlasDataset,
+  computeHeatLevel,
+  filterAndGroupAtlasDataset,
+  formatYearSpan
+} from './atlas-grouping.js';
 import { APP_VERSION } from './version.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
@@ -148,7 +157,34 @@ const state = {
   colnectPage: 1,
   colnectHasMore: false,
   colnectTotal: 0,
-  colnectSearchInFlight: false
+  colnectSearchInFlight: false,
+
+  // Gemini Structured Outputs recognition state
+  geminiFrontBlob: /** @type {Blob | null} */ (null),
+  geminiBackBlob: /** @type {Blob | null} */ (null),
+  geminiFrontFile: /** @type {File | null} */ (null),
+  geminiBackFile: /** @type {File | null} */ (null),
+  geminiFrontPreviewUrl: /** @type {string | null} */ (null),
+  geminiBackPreviewUrl: /** @type {string | null} */ (null),
+  geminiFrontFromForm: false,
+  geminiBackFromForm: false,
+  geminiResult: /** @type {Record<string, any> | null} */ (null),
+  geminiRawJson: '',
+  geminiModel: '',
+  geminiInFlight: false,
+  geminiOpenedFromForm: false,
+
+  // Atlas & chronology view state
+  atlasGroupBy: /** @type {'regions' | 'countries' | 'timeline'} */ ('regions'),
+  atlasRegionFilter: '',
+  atlasDecadeFilter: '',
+  atlasSearch: '',
+  atlasSortBy: /** @type {'count-desc' | 'timeline-asc' | 'timeline-desc' | 'name-asc'} */ ('count-desc'),
+  atlasDataset: /** @type {ReturnType<typeof buildAtlasDataset> | null} */ (null),
+  atlasSelectedGroupKey: '',
+  atlasAbort: /** @type {AbortController | null} */ (null),
+  atlasThumbUrls: /** @type {string[]} */ ([]),
+  atlasThumbToken: 0
 };
 
 /** @type {HTMLElement | null} */
@@ -1224,6 +1260,7 @@ function setActiveView(viewName, { focusForm = false } = {}) {
   $('view-list').hidden = viewName !== 'list';
   $('view-form').hidden = viewName !== 'form';
   $('view-summary').hidden = viewName !== 'summary';
+  $('view-atlas').hidden = viewName !== 'atlas';
   $('view-settings').hidden = viewName !== 'settings';
 
   const navTab = viewName === 'form' ? 'new' : viewName;
@@ -1237,6 +1274,14 @@ function setActiveView(viewName, { focusForm = false } = {}) {
     }
   });
 
+  if (viewName !== 'atlas') {
+    if (state.atlasAbort) {
+      state.atlasAbort.abort();
+      state.atlasAbort = null;
+    }
+    revokeAtlasThumbUrls();
+  }
+
   if (viewName === 'list') {
     scheduleListQuery(true);
   } else {
@@ -1248,6 +1293,8 @@ function setActiveView(viewName, { focusForm = false } = {}) {
 
     if (viewName === 'summary') {
       renderSummaryView();
+    } else if (viewName === 'atlas') {
+      renderAtlasView();
     } else if (viewName === 'settings') {
       renderSettingsView();
     } else if (viewName === 'form' && focusForm) {
@@ -2987,6 +3034,417 @@ async function renderSummaryView() {
   }
 }
 
+// Atlas & Chronology View (SVG World Map + Interactive Region/Country/Timeline Cards)
+function revokeAtlasThumbUrls() {
+  state.atlasThumbToken += 1;
+  if (state.atlasThumbUrls.length > 0) {
+    for (const url of state.atlasThumbUrls) {
+      URL.revokeObjectURL(url);
+    }
+    state.atlasThumbUrls = [];
+  }
+}
+
+async function hydrateAtlasThumbnails(containerEl) {
+  if (!containerEl) return;
+  const imgEls = Array.from(containerEl.querySelectorAll('img[data-atlas-thumb-uuid], img[data-atlas-thumb-id]'));
+  if (imgEls.length === 0) return;
+
+  const token = state.atlasThumbToken;
+  const seenBlobs = new Map();
+
+  for (const el of imgEls) {
+    if (token !== state.atlasThumbToken || state.activeView !== 'atlas') return;
+    const uuid = el.getAttribute('data-atlas-thumb-uuid') || '';
+    const id = el.getAttribute('data-atlas-thumb-id') || '';
+    const cacheKey = uuid || id;
+    if (!cacheKey) continue;
+
+    try {
+      let url = seenBlobs.get(cacheKey);
+      if (!url) {
+        const blob = await getThumbnailBlob(uuid, id);
+        if (token !== state.atlasThumbToken || state.activeView !== 'atlas') return;
+        if (!blob) continue;
+        url = URL.createObjectURL(blob);
+        seenBlobs.set(cacheKey, url);
+        state.atlasThumbUrls.push(url);
+      }
+      el.src = url;
+      el.hidden = false;
+    } catch {
+      // Keep fallback placeholder silently
+    }
+  }
+}
+
+function toggleAtlasRegionFilter(regionId) {
+  state.atlasRegionFilter = state.atlasRegionFilter === regionId ? '' : regionId;
+  state.atlasSelectedGroupKey = '';
+  renderAtlasUI();
+}
+
+function toggleAtlasDecadeFilter(decadeKey) {
+  state.atlasDecadeFilter = state.atlasDecadeFilter === decadeKey ? '' : decadeKey;
+  state.atlasSelectedGroupKey = '';
+  const decadeSelect = /** @type {HTMLSelectElement | null} */ ($('atlas-decade-select'));
+  if (decadeSelect) decadeSelect.value = state.atlasDecadeFilter;
+  renderAtlasUI();
+}
+
+function resetAtlasFilters() {
+  state.atlasRegionFilter = '';
+  state.atlasDecadeFilter = '';
+  state.atlasSearch = '';
+  state.atlasSelectedGroupKey = '';
+  const searchInput = /** @type {HTMLInputElement | null} */ ($('atlas-search-input'));
+  if (searchInput) searchInput.value = '';
+  const clearBtn = $('atlas-search-clear-btn');
+  if (clearBtn) clearBtn.hidden = true;
+  const decadeSelect = /** @type {HTMLSelectElement | null} */ ($('atlas-decade-select'));
+  if (decadeSelect) decadeSelect.value = '';
+  renderAtlasUI();
+}
+
+function populateAtlasDecadeOptions(dataset) {
+  const select = /** @type {HTMLSelectElement | null} */ ($('atlas-decade-select'));
+  if (!select) return;
+  const prev = state.atlasDecadeFilter;
+  select.innerHTML =
+    '<option value="">Minden korszak</option>' +
+    dataset.availableDecades
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.key)}">${escapeHtml(d.label)} (${formatNumber(d.records)} tétel)</option>`
+      )
+      .join('');
+  if (prev && dataset.availableDecades.some((d) => d.key === prev)) {
+    select.value = prev;
+  } else {
+    state.atlasDecadeFilter = '';
+    select.value = '';
+  }
+}
+
+function renderAtlasMapSvg(regionStats, maxMapRegionCount) {
+  const mapHost = $('atlas-map-container');
+  if (!mapHost) return;
+
+  const statsById = new Map(regionStats.map((r) => [r.id, r]));
+  const hasSelection = Boolean(state.atlasRegionFilter);
+
+  const regionsSvg = WORLD_ATLAS_REGION_SHAPES.map((shape) => {
+    const meta = ATLAS_REGIONS.find((r) => r.id === shape.id);
+    const stat = statsById.get(shape.id) || { records: 0, pieces: 0 };
+    const heat = computeHeatLevel(stat.records, maxMapRegionCount);
+    const isSelected = state.atlasRegionFilter === shape.id;
+    const isDimmed = hasSelection && !isSelected;
+    const classes = ['atlas-map-region', heat];
+    if (isSelected) classes.push('is-selected');
+    if (isDimmed) classes.push('is-dimmed');
+
+    const label = meta ? meta.shortLabel : shape.id;
+    const fullLabel = meta ? meta.label : shape.id;
+    const countText = stat.records > 0 ? `${stat.records} tétel` : '0';
+    const lx = meta ? meta.mapLabelX : 0;
+    const ly = meta ? meta.mapLabelY : 0;
+
+    return `
+      <g
+        class="${classes.join(' ')}"
+        data-atlas-region="${escapeHtml(shape.id)}"
+        role="button"
+        tabindex="0"
+        aria-pressed="${isSelected ? 'true' : 'false'}"
+        aria-label="${escapeHtml(`${fullLabel}: ${stat.records} tétel, ${stat.pieces} db`)}"
+      >
+        ${shape.paths.map((d) => `<path d="${d}" />`).join('')}
+        ${lx > 0 ? `<text x="${lx}" y="${ly}" class="atlas-map-label">${escapeHtml(label)}</text>` : ''}
+        ${lx > 0 && stat.records > 0 ? `<text x="${lx}" y="${ly + 14}" class="atlas-map-count">${escapeHtml(countText)}</text>` : ''}
+      </g>
+    `;
+  }).join('');
+
+  mapHost.innerHTML = `
+    <svg class="atlas-world-svg" viewBox="0 0 900 420" role="img" aria-label="Világtérkép földrajzi régiók szerinti eloszlása">
+      <g aria-hidden="true">
+        <line x1="0" y1="105" x2="900" y2="105" class="atlas-graticule" />
+        <line x1="0" y1="210" x2="900" y2="210" class="atlas-graticule" />
+        <line x1="0" y1="315" x2="900" y2="315" class="atlas-graticule" />
+        <line x1="225" y1="0" x2="225" y2="420" class="atlas-graticule" />
+        <line x1="450" y1="0" x2="450" y2="420" class="atlas-graticule" />
+        <line x1="675" y1="0" x2="675" y2="420" class="atlas-graticule" />
+      </g>
+      ${regionsSvg}
+    </svg>
+  `;
+}
+
+function renderAtlasUI() {
+  const dataset = state.atlasDataset;
+  if (!dataset) return;
+
+  revokeAtlasThumbUrls();
+
+  const subtitleEl = $('atlas-subtitle');
+  const kpisEl = $('atlas-kpis');
+  const regionStripEl = $('atlas-region-strip');
+  const resetRegionBtn = $('atlas-reset-region-btn');
+  const mapCaptionEl = $('atlas-map-caption');
+  const timelineBarsEl = $('atlas-timeline-bars');
+  const resetDecadeBtn = $('atlas-reset-decade-btn');
+  const cardsGridEl = $('atlas-cards-grid');
+  const drilldownEl = $('atlas-drilldown');
+  const drilldownKickerEl = $('atlas-drilldown-kicker');
+  const drilldownTitleEl = $('atlas-drilldown-title');
+  const drilldownListEl = $('atlas-drilldown-list');
+  const emptyEl = $('atlas-empty-state');
+  const emptyTitleEl = $('atlas-empty-title');
+  const emptyDescEl = $('atlas-empty-desc');
+  const emptyResetBtn = $('atlas-empty-reset-btn');
+
+  // Sync segmented tab states
+  document.querySelectorAll('[data-atlas-group]').forEach((btn) => {
+    const active = btn.getAttribute('data-atlas-group') === state.atlasGroupBy;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+
+  const view = filterAndGroupAtlasDataset(dataset, {
+    groupBy: state.atlasGroupBy,
+    regionFilter: state.atlasRegionFilter,
+    decadeFilter: state.atlasDecadeFilter,
+    search: state.atlasSearch,
+    sortBy: state.atlasSortBy
+  });
+
+  if (subtitleEl) {
+    subtitleEl.textContent = `${formatNumber(view.filteredItems.length)} tétel · ${formatNumber(view.groups.length)} csoport`;
+  }
+
+  if (kpisEl) {
+    const spanText = formatYearSpan(dataset.minYear, dataset.maxYear);
+    kpisEl.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">Régiók</div>
+        <div class="kpi-value">${formatNumber(dataset.knownRegionsCount)}</div>
+        <div class="kpi-sub">földrajzi térség</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Országok</div>
+        <div class="kpi-value">${formatNumber(dataset.countriesCount)}</div>
+        <div class="kpi-sub">azonosított kiadó</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Időszak</div>
+        <div class="kpi-value">${escapeHtml(spanText)}</div>
+        <div class="kpi-sub">${formatNumber(dataset.availableDecades.filter((d) => d.key !== 'undated').length)} évtized</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Feltérképezve</div>
+        <div class="kpi-value">${formatNumber(dataset.identifiedCount)}</div>
+        <div class="kpi-sub">/ ${formatNumber(dataset.totalRecords)} tétel</div>
+      </div>
+    `;
+  }
+
+  renderAtlasMapSvg(view.regionStats, view.maxMapRegionCount);
+
+  if (resetRegionBtn) resetRegionBtn.hidden = !state.atlasRegionFilter;
+  if (mapCaptionEl) {
+    if (state.atlasRegionFilter) {
+      const selMeta = ATLAS_REGIONS.find((r) => r.id === state.atlasRegionFilter);
+      mapCaptionEl.textContent = `Kijelölt régió: ${selMeta ? selMeta.label : state.atlasRegionFilter}. Kattints újra vagy az „Összes régió” gombra a visszaállításhoz.`;
+    } else {
+      mapCaptionEl.textContent = 'Kattints egy régióra a térképen vagy az alábbi listában a szűréshez.';
+    }
+  }
+
+  if (regionStripEl) {
+    const stripItems = view.regionStats.filter((r) => r.records > 0 || r.id === state.atlasRegionFilter);
+    regionStripEl.innerHTML = stripItems.length === 0
+      ? '<span class="muted-text">Még nincs besorolt tétel.</span>'
+      : stripItems
+          .map(
+            (r) => `
+              <button
+                type="button"
+                class="atlas-region-btn${state.atlasRegionFilter === r.id ? ' is-active' : ''}"
+                data-atlas-region-btn="${escapeHtml(r.id)}"
+                aria-pressed="${state.atlasRegionFilter === r.id ? 'true' : 'false'}"
+              >
+                <span>${escapeHtml(r.label)}</span>
+                <span class="atlas-region-btn-count">${formatNumber(r.records)}</span>
+              </button>
+            `
+          )
+          .join('');
+  }
+
+  if (resetDecadeBtn) resetDecadeBtn.hidden = !state.atlasDecadeFilter;
+  if (timelineBarsEl) {
+    timelineBarsEl.innerHTML = view.timelineBars.length === 0
+      ? '<span class="muted-text">Nincs időrendi adat a jelenlegi szűrésben.</span>'
+      : view.timelineBars
+          .map((bar) => {
+            const pct = view.maxTimelineBarCount > 0 ? Math.max(8, Math.round((bar.records / view.maxTimelineBarCount) * 100)) : 0;
+            const active = state.atlasDecadeFilter === bar.key;
+            return `
+              <button
+                type="button"
+                class="atlas-decade-btn${active ? ' is-active' : ''}"
+                data-atlas-decade-btn="${escapeHtml(bar.key)}"
+                aria-pressed="${active ? 'true' : 'false'}"
+                aria-label="${escapeHtml(`${bar.label}: ${bar.records} tétel`)}"
+              >
+                <div class="atlas-decade-top">
+                  <span class="atlas-decade-label">${escapeHtml(bar.shortLabel)}</span>
+                  <span class="atlas-decade-count">${formatNumber(bar.records)}</span>
+                </div>
+                <svg class="atlas-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
+                  <rect x="0" y="0" width="100" height="6" rx="3" class="atlas-bar-track" />
+                  <rect x="0" y="0" width="${pct}" height="6" rx="3" class="atlas-bar-fill" />
+                </svg>
+              </button>
+            `;
+          })
+          .join('');
+  }
+
+  const hasFilters = Boolean(state.atlasRegionFilter || state.atlasDecadeFilter || state.atlasSearch);
+  if (emptyEl && cardsGridEl && drilldownEl) {
+    if (dataset.totalRecords === 0) {
+      cardsGridEl.innerHTML = '';
+      drilldownEl.hidden = true;
+      emptyEl.hidden = false;
+      if (emptyTitleEl) emptyTitleEl.textContent = 'A gyűjtemény még üres';
+      if (emptyDescEl) emptyDescEl.textContent = 'Vegyél fel legalább egy bélyeget (vagy használd az AI felismerést), hogy megjelenjen a térképen és az időrendben.';
+      if (emptyResetBtn) emptyResetBtn.hidden = true;
+      return;
+    }
+
+    if (view.groups.length === 0) {
+      cardsGridEl.innerHTML = '';
+      drilldownEl.hidden = true;
+      emptyEl.hidden = false;
+      if (emptyTitleEl) emptyTitleEl.textContent = 'Nincs találat a szűrőkre';
+      if (emptyDescEl) emptyDescEl.textContent = 'Próbálj meg más keresőszót, vagy töröld a kiválasztott régió- és időszakszűrőket.';
+      if (emptyResetBtn) emptyResetBtn.hidden = !hasFilters;
+      return;
+    }
+
+    emptyEl.hidden = true;
+
+    // Check if an interactive group card is drilled open
+    const activeGroup = state.atlasSelectedGroupKey
+      ? view.groups.find((g) => g.key === state.atlasSelectedGroupKey) || null
+      : null;
+
+    if (activeGroup && drilldownEl && drilldownKickerEl && drilldownTitleEl && drilldownListEl) {
+      drilldownKickerEl.textContent = `${activeGroup.kicker} · ${activeGroup.yearSpan} · ${formatNumber(activeGroup.records)} tétel (${formatNumber(activeGroup.pieces)} db)`;
+      drilldownTitleEl.textContent = activeGroup.title;
+      drilldownListEl.innerHTML = activeGroup.items
+        .map((it) => {
+          const metaParts = [];
+          if (it.ev) metaParts.push(it.ev);
+          if (it.country && state.atlasGroupBy !== 'countries') metaParts.push(it.country);
+          if (it.katalogusszam) metaParts.push(it.katalogusszam);
+          if (it.wnsSzam) metaParts.push(`WNS: ${it.wnsSzam}`);
+          metaParts.push(`${it.db} db`);
+
+          return `
+            <button
+              type="button"
+              class="atlas-stamp-card"
+              data-atlas-stamp-id="${escapeHtml(it.id)}"
+            >
+              <div class="atlas-stamp-thumb-wrap">
+                ${
+                  it.hasImage
+                    ? `<img class="atlas-stamp-thumb" alt="${escapeHtml(it.megnevezes)}" data-atlas-thumb-uuid="${escapeHtml(it.uuid)}" data-atlas-thumb-id="${escapeHtml(it.id)}" hidden />`
+                    : `<span>${escapeHtml(it.ev ? it.ev.slice(0, 4) : '—')}</span>`
+                }
+              </div>
+              <div class="atlas-stamp-body">
+                <div class="atlas-stamp-title">${escapeHtml(it.megnevezes)}</div>
+                <div class="atlas-stamp-meta">${escapeHtml(metaParts.join(' · '))}</div>
+              </div>
+            </button>
+          `;
+        })
+        .join('');
+      drilldownEl.hidden = false;
+      hydrateAtlasThumbnails(drilldownListEl);
+    } else if (drilldownEl) {
+      drilldownEl.hidden = true;
+      if (drilldownListEl) drilldownListEl.innerHTML = '';
+    }
+
+    const maxGroupCount = Math.max(1, ...view.groups.map((g) => g.records));
+    cardsGridEl.innerHTML = view.groups
+      .map((g) => {
+        const pct = Math.max(6, Math.round((g.records / maxGroupCount) * 100));
+        const metaParts = [`${formatNumber(g.records)} tétel`, `${formatNumber(g.pieces)} db`, g.yearSpan];
+        if (state.atlasGroupBy !== 'countries' && g.countryCount > 0) {
+          metaParts.push(`${formatNumber(g.countryCount)} ország`);
+        }
+
+        const thumbSlots = Array.from({ length: 4 }, (_, idx) => {
+          const item = g.previewItems[idx];
+          if (item) {
+            return `<img class="atlas-mini-thumb" alt="${escapeHtml(item.megnevezes)}" data-atlas-thumb-uuid="${escapeHtml(item.uuid)}" data-atlas-thumb-id="${escapeHtml(item.id)}" hidden />`;
+          }
+          const fallbackItem = g.items[idx];
+          return `<span class="atlas-mini-thumb-empty">${escapeHtml(fallbackItem?.ev ? fallbackItem.ev.slice(0, 4) : '·')}</span>`;
+        }).join('');
+
+        return `
+          <button
+            type="button"
+            class="atlas-group-card"
+            data-atlas-open-group="${escapeHtml(g.key)}"
+          >
+            <p class="atlas-card-kicker">${escapeHtml(g.kicker)}</p>
+            <h3 class="atlas-card-title">${escapeHtml(g.title)}</h3>
+            <div class="atlas-card-meta">${escapeHtml(metaParts.join(' · '))}</div>
+            <svg class="atlas-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
+              <rect x="0" y="0" width="100" height="6" rx="3" class="atlas-bar-track" />
+              <rect x="0" y="0" width="${pct}" height="6" rx="3" class="atlas-bar-fill" />
+            </svg>
+            <div class="atlas-card-thumbs" aria-hidden="true">${thumbSlots}</div>
+            <div class="atlas-card-footer">
+              <span>${state.atlasSelectedGroupKey === g.key ? 'Megnyitva fent' : 'Tételek időrendben'}</span>
+              <span aria-hidden="true">→</span>
+            </div>
+          </button>
+        `;
+      })
+      .join('');
+
+    hydrateAtlasThumbnails(cardsGridEl);
+  }
+}
+
+async function renderAtlasView() {
+  if (state.atlasAbort) {
+    state.atlasAbort.abort();
+  }
+  const controller = new AbortController();
+  state.atlasAbort = controller;
+
+  try {
+    const records = await getAtlasStampSummaries({ signal: controller.signal });
+    if (!records || controller.signal.aborted || state.activeView !== 'atlas') return;
+    state.atlasDataset = buildAtlasDataset(records);
+    populateAtlasDecadeOptions(state.atlasDataset);
+    renderAtlasUI();
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      showToast(err instanceof Error ? err.message : 'Hiba az Atlasz nézet betöltésekor.');
+    }
+  }
+}
+
 // Settings View
 function renderSettingsView() {
   const meta = getMeta();
@@ -3499,6 +3957,537 @@ function applyColnectItemToForm(item) {
   closeColnectIdentifyModal(true);
 }
 
+// Gemini Structured Outputs Stamp Recognition
+function clearGeminiPreviewUrl(side) {
+  if (side === 'front' && state.geminiFrontPreviewUrl) {
+    URL.revokeObjectURL(state.geminiFrontPreviewUrl);
+    state.geminiFrontPreviewUrl = null;
+  }
+  if (side === 'back' && state.geminiBackPreviewUrl) {
+    URL.revokeObjectURL(state.geminiBackPreviewUrl);
+    state.geminiBackPreviewUrl = null;
+  }
+}
+
+function updateGeminiPhotoSlotUI(side) {
+  const isFront = side === 'front';
+  const blob = isFront ? state.geminiFrontBlob : state.geminiBackBlob;
+  const url = isFront ? state.geminiFrontPreviewUrl : state.geminiBackPreviewUrl;
+  const img = /** @type {HTMLImageElement | null} */ ($(`gemini-${side}-preview`));
+  const empty = $(`gemini-${side}-empty`);
+  const meta = $(`gemini-${side}-meta`);
+  const clearBtn = $(`gemini-${side}-clear-btn`);
+
+  if (img && empty && clearBtn) {
+    if (blob && url) {
+      img.src = url;
+      img.hidden = false;
+      empty.hidden = true;
+      clearBtn.hidden = false;
+      const kb = Math.max(1, Math.round(blob.size / 1024));
+      if (meta) meta.textContent = `${kb} KB`;
+    } else {
+      img.removeAttribute('src');
+      img.hidden = true;
+      empty.hidden = false;
+      clearBtn.hidden = true;
+      if (meta) meta.textContent = '';
+    }
+  }
+}
+
+function clearGeminiPhotoSlot(side) {
+  const isFront = side === 'front';
+  clearGeminiPreviewUrl(side);
+  if (isFront) {
+    state.geminiFrontBlob = null;
+    state.geminiFrontFile = null;
+    state.geminiFrontFromForm = false;
+  } else {
+    state.geminiBackBlob = null;
+    state.geminiBackFile = null;
+    state.geminiBackFromForm = false;
+  }
+  const input = /** @type {HTMLInputElement | null} */ ($(`gemini-${side}-input`));
+  if (input) input.value = '';
+  updateGeminiPhotoSlotUI(side);
+}
+
+function setGeminiPhotoSlotBlob(side, blob, file = null, fromForm = false) {
+  const isFront = side === 'front';
+  clearGeminiPreviewUrl(side);
+  const url = URL.createObjectURL(blob);
+  if (isFront) {
+    state.geminiFrontBlob = blob;
+    state.geminiFrontFile = file;
+    state.geminiFrontPreviewUrl = url;
+    state.geminiFrontFromForm = fromForm;
+  } else {
+    state.geminiBackBlob = blob;
+    state.geminiBackFile = file;
+    state.geminiBackPreviewUrl = url;
+    state.geminiBackFromForm = fromForm;
+  }
+  updateGeminiPhotoSlotUI(side);
+}
+
+function resetGeminiResultUI() {
+  state.geminiResult = null;
+  state.geminiRawJson = '';
+  state.geminiModel = '';
+  const panel = $('gemini-result-panel');
+  if (panel) panel.hidden = true;
+  const grid = $('gemini-result-grid');
+  if (grid) grid.innerHTML = '';
+  const uncWrap = $('gemini-uncertainties-wrap');
+  if (uncWrap) uncWrap.hidden = true;
+  const uncList = $('gemini-uncertainties-list');
+  if (uncList) uncList.innerHTML = '';
+  const rawPre = $('gemini-raw-json');
+  if (rawPre) rawPre.textContent = '';
+}
+
+function blobToBase64Payload(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Nem sikerült beolvasni a képet.'));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      const dataBase64 = idx >= 0 ? result.slice(idx + 1) : result;
+      const mimeType = (blob.type || 'image/jpeg').split(';')[0].trim().toLowerCase();
+      resolve({ dataBase64, mimeType });
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function refreshGeminiServerStatus() {
+  const statusEl = $('gemini-modal-status');
+  if (!statusEl) return;
+
+  if (!navigator.onLine) {
+    setColnectStatusBanner(statusEl, 'warn', 'Offline mód: a Gemini felismeréshez internetkapcsolat szükséges.');
+    return;
+  }
+
+  try {
+    const resp = await fetch('/api/gemini/status', { headers: { Accept: 'application/json' } });
+    const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || !ct.includes('application/json')) {
+      setColnectStatusBanner(statusEl, 'warn', 'A Gemini API végpont ebben a környezetben nem válaszol JSON-nal.');
+      return;
+    }
+    const data = await resp.json();
+    if (data.configured) {
+      setColnectStatusBanner(
+        statusEl,
+        'ok',
+        `Gemini API kész (modell: ${data.model || 'gemini-4-hydrogen'}). Válassz bélyegfotót az elemzéshez.`
+      );
+    } else {
+      setColnectStatusBanner(
+        statusEl,
+        'warn',
+        'A GEMINI_API_KEY még nincs beállítva a szerveren. Add meg a Settings > Secrets panelen.'
+      );
+    }
+  } catch {
+    setColnectStatusBanner(statusEl, 'warn', 'Nem sikerült ellenőrizni a Gemini szerverállapotot.');
+  }
+}
+
+async function openGeminiIdentifyModal({ fromForm = false } = {}) {
+  state.geminiOpenedFromForm = Boolean(fromForm && state.activeView === 'form');
+  clearGeminiPhotoSlot('front');
+  clearGeminiPhotoSlot('back');
+  resetGeminiResultUI();
+
+  const hintInput = /** @type {HTMLInputElement | null} */ ($('gemini-hint-input'));
+  if (hintInput) hintInput.value = '';
+  const sourceNote = $('gemini-source-note');
+  if (sourceNote) {
+    sourceNote.textContent = '';
+    sourceNote.hidden = true;
+  }
+  const analyzeBtn = /** @type {HTMLButtonElement | null} */ ($('gemini-analyze-btn'));
+  if (analyzeBtn) {
+    analyzeBtn.disabled = false;
+    analyzeBtn.textContent = 'Felismerés indítása';
+  }
+
+  const reusedParts = [];
+  if (state.geminiOpenedFromForm) {
+    let frontBlob = state.frontAction === 'set' ? state.frontBlob : null;
+    let backBlob = state.backAction === 'set' ? state.backBlob : null;
+
+    if ((!frontBlob && state.frontAction === 'keep') || (!backBlob && state.backAction === 'keep')) {
+      if (state.editingId) {
+        try {
+          const imgs = await getImagesForStamp(state.editingUuid, state.editingId);
+          if (!frontBlob && state.frontAction === 'keep' && imgs.front?.blob) {
+            frontBlob = imgs.front.blob;
+          }
+          if (!backBlob && state.backAction === 'keep' && imgs.back?.blob) {
+            backBlob = imgs.back.blob;
+          }
+        } catch {
+          // Ignore IDB read issues; user can pick files manually
+        }
+      }
+    }
+
+    if (frontBlob) {
+      setGeminiPhotoSlotBlob('front', frontBlob, null, true);
+      reusedParts.push('előlap');
+    }
+    if (backBlob) {
+      setGeminiPhotoSlotBlob('back', backBlob, null, true);
+      reusedParts.push('hátoldal');
+    }
+
+    if (reusedParts.length > 0 && sourceNote) {
+      sourceNote.textContent = `Az űrlapon lévő ${reusedParts.join(' és ')} kép automatikusan betöltve.`;
+      sourceNote.hidden = false;
+    }
+  }
+
+  openManagedModal('gemini-identify-modal', 'gemini-hint-input', () => {
+    clearGeminiPreviewUrl('front');
+    clearGeminiPreviewUrl('back');
+    state.geminiFrontBlob = null;
+    state.geminiBackBlob = null;
+    state.geminiFrontFile = null;
+    state.geminiBackFile = null;
+    state.geminiFrontFromForm = false;
+    state.geminiBackFromForm = false;
+    state.geminiResult = null;
+    state.geminiRawJson = '';
+    state.geminiInFlight = false;
+  });
+
+  refreshGeminiServerStatus();
+}
+
+function closeGeminiIdentifyModal(restoreFocus = true) {
+  closeManagedModal('gemini-identify-modal', {
+    restoreFocus,
+    fallbackFocusEl: state.geminiOpenedFromForm
+      ? $('form-gemini-identify-btn') || $('field-megnevezes')
+      : $('top-ai-scan-btn')
+  });
+}
+
+async function handleGeminiPhotoInput(side, file) {
+  if (!file) return;
+  const statusEl = $('gemini-modal-status');
+  try {
+    await validateImageUploadFile(file);
+    const { blob } = await resizeImageToJpeg(file, 1024, 0.86);
+    setGeminiPhotoSlotBlob(side, blob, file, false);
+    resetGeminiResultUI();
+  } catch (err) {
+    setColnectStatusBanner(
+      statusEl,
+      'error',
+      err instanceof Error ? err.message : 'Nem sikerült betölteni a képet.'
+    );
+  }
+}
+
+function renderGeminiResultPanel(result, rawJson, model) {
+  const panel = $('gemini-result-panel');
+  const titleEl = $('gemini-res-title');
+  const modelEl = $('gemini-res-model');
+  const badgeEl = $('gemini-confidence-badge');
+  const gridEl = $('gemini-result-grid');
+  const uncWrap = $('gemini-uncertainties-wrap');
+  const uncList = $('gemini-uncertainties-list');
+  const rawPre = $('gemini-raw-json');
+  const applyBtn = $('gemini-apply-btn');
+
+  if (!panel || !result) return;
+
+  if (titleEl) titleEl.textContent = result.megnevezes || 'Ismeretlen bélyeg';
+  if (modelEl) modelEl.textContent = model ? `Modell: ${model}` : '';
+
+  if (badgeEl) {
+    const conf = String(result.bizonyossag || 'alacsony').toLowerCase();
+    badgeEl.className = 'gemini-confidence-badge';
+    if (conf === 'magas') {
+      badgeEl.classList.add('is-high');
+      badgeEl.textContent = 'Bizonyosság: magas';
+    } else if (conf === 'közepes') {
+      badgeEl.classList.add('is-medium');
+      badgeEl.textContent = 'Bizonyosság: közepes';
+    } else {
+      badgeEl.classList.add('is-low');
+      badgeEl.textContent = 'Bizonyosság: alacsony';
+    }
+  }
+
+  const rows = [
+    ['Ország', result.orszag],
+    ['Év', result.ev],
+    ['Sorozat', result.sorozatNeve],
+    ['Névérték', result.nevertEk],
+    ['Típus', result.tipus],
+    ['Látható állapot', result.allapot || 'Nem állapítható meg'],
+    ['Katalógusszám javaslat', result.katalogusszamJavaslat],
+    ['WNS szám javaslat', result.wnsSzamJavaslat],
+    ['Szín és motívum', result.szinEsMotivum, true],
+    ['Megjegyzés', result.megjegyzes, true]
+  ].filter(([, val]) => Boolean(val));
+
+  if (gridEl) {
+    gridEl.innerHTML = rows
+      .map(
+        ([label, val, wide]) => `
+        <div class="gemini-result-item${wide ? ' gemini-result-item-wide' : ''}">
+          <dt>${escapeHtml(String(label))}</dt>
+          <dd>${escapeHtml(String(val))}</dd>
+        </div>
+      `
+      )
+      .join('');
+  }
+
+  const uncertainties = Array.isArray(result.bizonytalansagok) ? result.bizonytalansagok : [];
+  if (uncWrap && uncList) {
+    if (uncertainties.length > 0) {
+      uncList.innerHTML = uncertainties.map((u) => `<li>${escapeHtml(String(u))}</li>`).join('');
+      uncWrap.hidden = false;
+    } else {
+      uncList.innerHTML = '';
+      uncWrap.hidden = true;
+    }
+  }
+
+  if (rawPre) rawPre.textContent = rawJson || JSON.stringify(result, null, 2);
+  if (applyBtn) {
+    applyBtn.textContent = state.geminiOpenedFromForm
+      ? 'Adatok átvétele az űrlapra'
+      : 'Új bélyeg űrlapra átvétel';
+  }
+  panel.hidden = false;
+}
+
+async function runGeminiIdentify() {
+  if (state.geminiInFlight) return;
+  const statusEl = $('gemini-modal-status');
+  const analyzeBtn = /** @type {HTMLButtonElement | null} */ ($('gemini-analyze-btn'));
+
+  if (!navigator.onLine) {
+    setColnectStatusBanner(statusEl, 'warn', 'Offline módban a Gemini felismerés nem érhető el.');
+    return;
+  }
+
+  if (!state.geminiFrontBlob) {
+    setColnectStatusBanner(statusEl, 'warn', 'Először tölts fel vagy fotózz egy előlapi bélyegképet.');
+    return;
+  }
+
+  state.geminiInFlight = true;
+  if (analyzeBtn) {
+    analyzeBtn.disabled = true;
+    analyzeBtn.textContent = 'Elemzés folyamatban…';
+  }
+  resetGeminiResultUI();
+  setColnectStatusBanner(statusEl, '', 'A Gemini elemzi a bélyegfotó(ka)t strukturált JSON kimenettel…');
+
+  try {
+    const frontPayload = await blobToBase64Payload(state.geminiFrontBlob);
+    const backPayload = state.geminiBackBlob ? await blobToBase64Payload(state.geminiBackBlob) : null;
+    const hintVal = String(/** @type {HTMLInputElement | null} */ ($('gemini-hint-input'))?.value || '').trim();
+
+    const resp = await fetch('/api/gemini/identify-stamp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        frontImage: frontPayload,
+        backImage: backPayload,
+        hint: hintVal
+      })
+    });
+
+    const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      setColnectStatusBanner(
+        statusEl,
+        'warn',
+        'A Gemini API végpont ebben a környezetben nem válaszol JSON-nal.'
+      );
+      return;
+    }
+
+    const data = await resp.json();
+    if (!resp.ok) {
+      const tone = data.code === 'GEMINI_NOT_CONFIGURED' ? 'warn' : 'error';
+      setColnectStatusBanner(statusEl, tone, data.error || 'A Gemini felismerés sikertelen.');
+      return;
+    }
+
+    state.geminiResult = data.result || null;
+    state.geminiRawJson = data.rawJson || JSON.stringify(data.result || {}, null, 2);
+    state.geminiModel = String(data.model || '');
+
+    renderGeminiResultPanel(state.geminiResult, state.geminiRawJson, state.geminiModel);
+    setColnectStatusBanner(
+      statusEl,
+      'ok',
+      `Sikeres felismerés (${state.geminiModel || 'gemini-4-hydrogen'}). Ellenőrizd az adatokat átvétel előtt.`
+    );
+  } catch (err) {
+    setColnectStatusBanner(
+      statusEl,
+      'error',
+      err instanceof Error ? `Hálózati hiba: ${err.message}` : 'Nem sikerült elérni a Gemini API-t.'
+    );
+  } finally {
+    state.geminiInFlight = false;
+    if (analyzeBtn) {
+      analyzeBtn.disabled = false;
+      analyzeBtn.textContent = 'Felismerés indítása';
+    }
+  }
+}
+
+function buildGeminiNotesBlock(result) {
+  const parts = [];
+  if (result.orszag) parts.push(`Ország: ${result.orszag}`);
+  if (result.nevertEk) parts.push(`Névérték: ${result.nevertEk}`);
+  if (result.szinEsMotivum) parts.push(`Leírás: ${result.szinEsMotivum}`);
+  if (result.megjegyzes) parts.push(`AI megjegyzés: ${result.megjegyzes}`);
+  return parts.join('\n');
+}
+
+async function applyGeminiResultToForm() {
+  const result = state.geminiResult;
+  if (!result) return;
+
+  const frontBlobToAttach = !state.geminiFrontFromForm ? state.geminiFrontBlob : null;
+  const backBlobToAttach = !state.geminiBackFromForm ? state.geminiBackBlob : null;
+  const frontFileToHash = state.geminiFrontFile;
+  const backFileToHash = state.geminiBackFile;
+  const wasFromForm = state.geminiOpenedFromForm && state.activeView === 'form';
+
+  const notesBlock = buildGeminiNotesBlock(result);
+
+  if (!wasFromForm) {
+    await openNewStampForm({
+      megnevezes: result.megnevezes && result.megnevezes !== 'Ismeretlen bélyeg' ? result.megnevezes : '',
+      ev: result.ev || '',
+      sorozatNeve: result.sorozatNeve || '',
+      tipus: result.tipus || '',
+      allapot: result.allapot || '',
+      katalogusszam: result.katalogusszamJavaslat || '',
+      wnsSzam: result.wnsSzamJavaslat || '',
+      megjegyzes: notesBlock
+    });
+
+    const attachSide = async (side, blob, sourceFile) => {
+      if (!blob) return;
+      try {
+        const resized = await resizeImageToJpeg(blob, 800, 0.8);
+        const hashes = await computeImageFingerprintsFromBlob(resized.blob, sourceFile || undefined);
+        const url = URL.createObjectURL(resized.blob);
+        const kb = Math.max(1, Math.round(resized.blob.size / 1024));
+        if (side === 'front') {
+          if (state.frontPreviewUrl) URL.revokeObjectURL(state.frontPreviewUrl);
+          state.frontAction = 'set';
+          state.frontBlob = resized.blob;
+          state.frontPreviewUrl = url;
+          state.frontHashes = hashes;
+        } else {
+          if (state.backPreviewUrl) URL.revokeObjectURL(state.backPreviewUrl);
+          state.backAction = 'set';
+          state.backBlob = resized.blob;
+          state.backPreviewUrl = url;
+          state.backHashes = hashes;
+        }
+        updatePhotoSlotUI(side, url, `${resized.width}×${resized.height} px · ${kb} KB`, hashes);
+      } catch {
+        // Ignore preview attach failure; form fields remain filled
+      }
+    };
+
+    await attachSide('front', frontBlobToAttach, frontFileToHash);
+    await attachSide('back', backBlobToAttach, backFileToHash);
+    state.formDirty = true;
+    closeGeminiIdentifyModal(false);
+    showToast('AI adatok és képek átvéve az új bélyeg űrlapjára.');
+    return;
+  }
+
+  let appliedCount = 0;
+  const setIfCandidate = (fieldId, value, fieldKey) => {
+    const clean = String(value || '').trim();
+    if (!clean) return;
+    const el = /** @type {HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null} */ ($(fieldId));
+    if (!el) return;
+    if (el.tagName === 'SELECT') {
+      if (hasOption(el, clean)) {
+        el.value = clean;
+        appliedCount += 1;
+      }
+      return;
+    }
+    if (!String(el.value || '').trim()) {
+      el.value = clean;
+      setFieldValidationError(fieldKey, null);
+      appliedCount += 1;
+    }
+  };
+
+  setIfCandidate(
+    'field-megnevezes',
+    result.megnevezes && result.megnevezes !== 'Ismeretlen bélyeg' ? result.megnevezes : '',
+    'megnevezes'
+  );
+  setIfCandidate('field-ev', result.ev, 'ev');
+  setIfCandidate('field-sorozatNeve', result.sorozatNeve, 'sorozatNeve');
+  setIfCandidate('field-katalogusszam', result.katalogusszamJavaslat, 'katalogusszam');
+  setIfCandidate('field-wnsSzam', result.wnsSzamJavaslat, 'wnsSzam');
+  setIfCandidate('field-tipus', result.tipus, 'tipus');
+  if (result.allapot) {
+    setIfCandidate('field-allapot', result.allapot, 'allapot');
+  }
+
+  const notesEl = /** @type {HTMLTextAreaElement | null} */ ($('field-megjegyzes'));
+  if (notesEl && notesBlock) {
+    const existingNotes = String(notesEl.value || '').trim();
+    if (!existingNotes) {
+      notesEl.value = notesBlock;
+      appliedCount += 1;
+    } else if (!existingNotes.includes(notesBlock)) {
+      notesEl.value = `${existingNotes}\n\n${notesBlock}`;
+      appliedCount += 1;
+    }
+  }
+
+  if (appliedCount > 0) {
+    state.formDirty = true;
+    showToast(`Gemini AI adatok átvéve (${appliedCount} mező).`);
+  } else {
+    showToast('Minden AI által javasolt mező már ki volt töltve.');
+  }
+
+  closeGeminiIdentifyModal(true);
+}
+
+async function copyGeminiJsonToClipboard() {
+  if (!state.geminiRawJson) return;
+  try {
+    await navigator.clipboard.writeText(state.geminiRawJson);
+    showToast('Strukturált JSON a vágólapra másolva.');
+  } catch {
+    showToast('A JSON másolása nem sikerült ebben a böngészőben.');
+  }
+}
+
 function renderEditableOptionList(kind, listId, items) {
   const ul = $(listId);
   ul.innerHTML = items
@@ -3749,6 +4738,8 @@ async function reloadCatalogData() {
     await executeListQuery();
   } else if (state.activeView === 'summary') {
     await renderSummaryView();
+  } else if (state.activeView === 'atlas') {
+    await renderAtlasView();
   }
 }
 
@@ -3775,9 +4766,129 @@ function bindEvents() {
     });
   });
 
+  $('top-ai-scan-btn')?.addEventListener('click', () => openGeminiIdentifyModal({ fromForm: false }));
   $('top-new-btn').addEventListener('click', () => openNewStampForm());
   $('empty-add-btn').addEventListener('click', () => openNewStampForm());
   $('empty-reset-btn').addEventListener('click', resetAllFilters);
+
+  // Atlas & Chronology View events
+  document.querySelectorAll('[data-atlas-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextGroup = /** @type {'regions' | 'countries' | 'timeline'} */ (
+        btn.getAttribute('data-atlas-group') || 'regions'
+      );
+      state.atlasGroupBy = nextGroup;
+      state.atlasSelectedGroupKey = '';
+      if (nextGroup === 'timeline' && state.atlasSortBy === 'count-desc') {
+        state.atlasSortBy = 'timeline-asc';
+        const sortSel = /** @type {HTMLSelectElement | null} */ ($('atlas-sort-select'));
+        if (sortSel) sortSel.value = 'timeline-asc';
+      }
+      renderAtlasUI();
+    });
+  });
+
+  $('atlas-map-container')?.addEventListener('click', (e) => {
+    const regionEl = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-region]');
+    if (!regionEl) return;
+    const regionId = regionEl.getAttribute('data-atlas-region');
+    if (regionId) toggleAtlasRegionFilter(regionId);
+  });
+
+  $('atlas-map-container')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const regionEl = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-region]');
+    if (!regionEl) return;
+    e.preventDefault();
+    const regionId = regionEl.getAttribute('data-atlas-region');
+    if (regionId) toggleAtlasRegionFilter(regionId);
+  });
+
+  $('atlas-region-strip')?.addEventListener('click', (e) => {
+    const btn = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-region-btn]');
+    if (!btn) return;
+    const regionId = btn.getAttribute('data-atlas-region-btn');
+    if (regionId) toggleAtlasRegionFilter(regionId);
+  });
+
+  $('atlas-timeline-bars')?.addEventListener('click', (e) => {
+    const btn = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-decade-btn]');
+    if (!btn) return;
+    const decadeKey = btn.getAttribute('data-atlas-decade-btn');
+    if (decadeKey) toggleAtlasDecadeFilter(decadeKey);
+  });
+
+  $('atlas-reset-region-btn')?.addEventListener('click', () => {
+    state.atlasRegionFilter = '';
+    state.atlasSelectedGroupKey = '';
+    renderAtlasUI();
+  });
+
+  $('atlas-reset-decade-btn')?.addEventListener('click', () => {
+    state.atlasDecadeFilter = '';
+    state.atlasSelectedGroupKey = '';
+    const decadeSel = /** @type {HTMLSelectElement | null} */ ($('atlas-decade-select'));
+    if (decadeSel) decadeSel.value = '';
+    renderAtlasUI();
+  });
+
+  const atlasSearchInput = /** @type {HTMLInputElement | null} */ ($('atlas-search-input'));
+  atlasSearchInput?.addEventListener('input', () => {
+    state.atlasSearch = atlasSearchInput.value;
+    const clearBtn = $('atlas-search-clear-btn');
+    if (clearBtn) clearBtn.hidden = !state.atlasSearch;
+    state.atlasSelectedGroupKey = '';
+    renderAtlasUI();
+  });
+
+  $('atlas-search-clear-btn')?.addEventListener('click', () => {
+    state.atlasSearch = '';
+    if (atlasSearchInput) atlasSearchInput.value = '';
+    const clearBtn = $('atlas-search-clear-btn');
+    if (clearBtn) clearBtn.hidden = true;
+    state.atlasSelectedGroupKey = '';
+    renderAtlasUI();
+    atlasSearchInput?.focus();
+  });
+
+  $('atlas-decade-select')?.addEventListener('change', (e) => {
+    state.atlasDecadeFilter = /** @type {HTMLSelectElement} */ (e.target).value;
+    state.atlasSelectedGroupKey = '';
+    renderAtlasUI();
+  });
+
+  $('atlas-sort-select')?.addEventListener('change', (e) => {
+    state.atlasSortBy = /** @type {'count-desc' | 'timeline-asc' | 'timeline-desc' | 'name-asc'} */ (
+      /** @type {HTMLSelectElement} */ (e.target).value
+    );
+    renderAtlasUI();
+  });
+
+  $('atlas-cards-grid')?.addEventListener('click', (e) => {
+    const card = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-open-group]');
+    if (!card) return;
+    const key = card.getAttribute('data-atlas-open-group') || '';
+    state.atlasSelectedGroupKey = state.atlasSelectedGroupKey === key ? '' : key;
+    renderAtlasUI();
+    if (state.atlasSelectedGroupKey) {
+      $('atlas-drilldown')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
+
+  $('atlas-drilldown-close-btn')?.addEventListener('click', () => {
+    state.atlasSelectedGroupKey = '';
+    renderAtlasUI();
+  });
+
+  $('atlas-drilldown-list')?.addEventListener('click', (e) => {
+    const stampBtn = /** @type {HTMLElement} */ (e.target).closest('[data-atlas-stamp-id]');
+    if (!stampBtn) return;
+    const stampId = stampBtn.getAttribute('data-atlas-stamp-id');
+    if (stampId) openDetailModal(stampId);
+  });
+
+  $('atlas-empty-reset-btn')?.addEventListener('click', resetAtlasFilters);
+  $('atlas-empty-add-btn')?.addEventListener('click', () => openNewStampForm());
 
   // Backup reminder
   $('reminder-export-btn').addEventListener('click', () => runExport({ includeCsv: true, includeZip: true }));
@@ -4271,6 +5382,28 @@ function bindEvents() {
       closeColnectIdentifyModal(true);
     }
   });
+
+  // Gemini Structured Outputs stamp recognition events
+  $('form-gemini-identify-btn')?.addEventListener('click', () => openGeminiIdentifyModal({ fromForm: true }));
+  $('gemini-close-btn')?.addEventListener('click', () => closeGeminiIdentifyModal(true));
+  $('gemini-identify-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('gemini-identify-modal')) {
+      closeGeminiIdentifyModal(true);
+    }
+  });
+  $('gemini-front-input')?.addEventListener('change', (e) => {
+    const file = /** @type {HTMLInputElement} */ (e.target).files?.[0] || null;
+    handleGeminiPhotoInput('front', file);
+  });
+  $('gemini-back-input')?.addEventListener('change', (e) => {
+    const file = /** @type {HTMLInputElement} */ (e.target).files?.[0] || null;
+    handleGeminiPhotoInput('back', file);
+  });
+  $('gemini-front-clear-btn')?.addEventListener('click', () => clearGeminiPhotoSlot('front'));
+  $('gemini-back-clear-btn')?.addEventListener('click', () => clearGeminiPhotoSlot('back'));
+  $('gemini-analyze-btn')?.addEventListener('click', runGeminiIdentify);
+  $('gemini-apply-btn')?.addEventListener('click', applyGeminiResultToForm);
+  $('gemini-copy-json-btn')?.addEventListener('click', copyGeminiJsonToClipboard);
   $('colnect-search-form')?.addEventListener('submit', runColnectSearch);
   $('colnect-load-more-btn')?.addEventListener('click', () => fetchColnectSearchPage({ append: true }));
   $('colnect-results-list')?.addEventListener('click', (e) => {
@@ -4373,6 +5506,8 @@ function bindEvents() {
         closeImageDuplicateModal({ action: 'dismiss' }, true);
       } else if (topFrame.modalId === 'colnect-identify-modal') {
         closeColnectIdentifyModal(true);
+      } else if (topFrame.modalId === 'gemini-identify-modal') {
+        closeGeminiIdentifyModal(true);
       } else if (topFrame.modalId === 'ios-modal') {
         closeInstallGuideModal();
       } else if (topFrame.modalId === 'detail-modal') {

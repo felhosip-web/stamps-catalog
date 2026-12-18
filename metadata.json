@@ -2,5 +2,5 @@
   "name": "Bélyegtár",
   "description": "Magyar nyelvű, mobilra optimalizált offline bélyeggyűjtemény-nyilvántartó PWA alkalmazás.",
   "requestFramePermissions": ["camera"],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

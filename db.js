@@ -2500,6 +2500,117 @@ export async function getCollectionSummary({ signal = null } = {}) {
 }
 
 /**
+ * Streams lightweight stamp metadata records (no image Blobs) plus image-presence
+ * flags for the Atlas view (regions, countries, chronology).
+ * @param {{ signal?: AbortSignal | null }} [options]
+ */
+export async function getAtlasStampSummaries({ signal = null } = {}) {
+  if (signal && signal.aborted) {
+    return null;
+  }
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STAMPS_STORE, IMAGES_STORE], 'readonly');
+    const stampsStore = tx.objectStore(STAMPS_STORE);
+    const imagesStore = tx.objectStore(IMAGES_STORE);
+
+    /** @type {Array<Record<string, any>>} */
+    const rows = [];
+    /** @type {Set<string>} */
+    const frontImageRefs = new Set();
+
+    let stampsDone = false;
+    let imagesDone = false;
+    let settled = false;
+
+    const tryFinish = (cancelled = false) => {
+      if (settled) return;
+      if (cancelled) {
+        settled = true;
+        resolve(null);
+        return;
+      }
+      if (stampsDone && imagesDone) {
+        settled = true;
+        for (const r of rows) {
+          r.hasImage = Boolean(
+            (r.uuid && frontImageRefs.has(r.uuid)) || frontImageRefs.has(r.id)
+          );
+        }
+        resolve(rows);
+      }
+    };
+
+    const stampsReq = stampsStore.openCursor();
+    stampsReq.onsuccess = () => {
+      if (signal && signal.aborted) {
+        tryFinish(true);
+        return;
+      }
+      const cursor = stampsReq.result;
+      if (!cursor) {
+        stampsDone = true;
+        tryFinish(false);
+        return;
+      }
+      const s = cursor.value;
+      if (s && s.id) {
+        rows.push({
+          id: s.id,
+          uuid: s.uuid || '',
+          megnevezes: s.megnevezes || '',
+          ev: s.ev || '',
+          db: Math.max(1, Number(s.db) || 1),
+          sorozatNeve: s.sorozatNeve || '',
+          tipus: s.tipus || '',
+          allapot: s.allapot || '',
+          katalogusszam: s.katalogusszam || '',
+          wnsSzam: s.wnsSzam || '',
+          colnectSzam: s.colnectSzam || '',
+          hely: s.hely || '',
+          megjegyzes: s.megjegyzes || '',
+          orszag: s.orszag || '',
+          hasImage: false
+        });
+      }
+      cursor.continue();
+    };
+    stampsReq.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(stampsReq.error || new Error('Atlasz adatok olvasása sikertelen.'));
+      }
+    };
+
+    const imgKeyReq =
+      typeof imagesStore.openKeyCursor === 'function'
+        ? imagesStore.openKeyCursor()
+        : imagesStore.openCursor();
+
+    imgKeyReq.onsuccess = () => {
+      if (signal && signal.aborted) {
+        tryFinish(true);
+        return;
+      }
+      const cursor = imgKeyReq.result;
+      if (!cursor) {
+        imagesDone = true;
+        tryFinish(false);
+        return;
+      }
+      const pk = String(cursor.primaryKey ?? cursor.key ?? '');
+      const ownerKey = pk.replace(/_(front|back)$/, '');
+      if (ownerKey) frontImageRefs.add(ownerKey);
+      cursor.continue();
+    };
+    imgKeyReq.onerror = () => {
+      imagesDone = true;
+      tryFinish(false);
+    };
+  });
+}
+
+/**
  * Returns front and back image records for a stampUuid (with stampId fallback).
  * @param {string} stampUuid
  * @param {string | null} [stampId]
