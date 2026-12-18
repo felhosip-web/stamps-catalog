@@ -97,8 +97,6 @@ export async function createApp(options: CreateAppOptions = {}) {
       res.status(429).json({ error: 'A napi 30 felismerési keret elfogyott.', code: 'GEMINI_DAILY_QUOTA' });
       return true;
     }
-    if (!usage || usage.day !== day) geminiDailyUsage.set(tokenHash, { day, count: 1 });
-    else usage.count += 1;
 
     if (now - lastUpstreamCallAt < GEMINI_MIN_INTERVAL_MS) {
       res.setHeader('Retry-After', String(Math.ceil((GEMINI_MIN_INTERVAL_MS - (now - lastUpstreamCallAt)) / 1000)));
@@ -111,6 +109,8 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
     lastUpstreamCallAt = now;
     geminiInFlight += 1;
+    if (!usage || usage.day !== day) geminiDailyUsage.set(tokenHash, { day, count: 1 });
+    else usage.count += 1;
     return false;
   }
 
@@ -429,7 +429,14 @@ export async function createApp(options: CreateAppOptions = {}) {
     (req: Request, res: Response, next: NextFunction) => {
       if (rejectGeminiAuth(req, res)) return;
       if (enforceGeminiLimits(req, res)) return;
-      res.on('close', () => { if (!res.writableEnded) geminiInFlight = Math.max(0, geminiInFlight - 1); });
+      let slotReleased = false;
+      const releaseSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
+        geminiInFlight = Math.max(0, geminiInFlight - 1);
+      };
+      res.on('finish', releaseSlot);
+      res.on('close', releaseSlot);
       next();
     },
     (req: Request, res: Response, next: NextFunction) => {
@@ -453,7 +460,6 @@ export async function createApp(options: CreateAppOptions = {}) {
       });
     },
     async (req: Request, res: Response) => {
-      res.on('finish', () => { geminiInFlight = Math.max(0, geminiInFlight - 1); });
       const config = getGeminiConfigFromEnv(envSource);
       if (!config.configured) {
         res.status(503).json({
