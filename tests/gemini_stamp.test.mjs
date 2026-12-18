@@ -420,3 +420,100 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
     await stopTestServer(server);
   }
 });
+
+
+test('GEM-07: Gemini IP throttling enforces a rolling 60-second window', async () => {
+  const originalNow = Date.now;
+  let now = 100_000;
+  Date.now = () => now;
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSyROLLINGWINDOWTESTKEY000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({
+      interactions: { create: async () => ({ output_text: '{}' }) }
+    })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  try {
+    for (const timestamp of [100_000, 120_000, 130_000, 140_000, 150_000, 160_000]) {
+      now = timestamp;
+      const response = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+        body: JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } })
+      });
+      assert.equal(response.status, 200, `request at ${timestamp} should be admitted`);
+    }
+    now = 170_000;
+    const limited = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+      body: JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } })
+    });
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).code, 'GEMINI_IP_RATE_LIMIT');
+  } finally {
+    Date.now = originalNow;
+    await stopTestServer(server);
+  }
+});
+
+test('GEM-08: a disconnected client does not release the Gemini slot before provider work settles', async () => {
+  let finishFirstProviderCall;
+  let signalProviderStarted;
+  const providerStarted = new Promise((resolve) => { signalProviderStarted = resolve; });
+  let providerCalls = 0;
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSyDISCONNECTTESTKEY000000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({
+      interactions: {
+        create: async () => {
+          providerCalls += 1;
+          if (providerCalls === 1) {
+            signalProviderStarted();
+            return new Promise((resolve) => { finishFirstProviderCall = () => resolve({ output_text: '{}' }); });
+          }
+          return { output_text: '{}' };
+        }
+      }
+    })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  const payload = JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } });
+  try {
+    const abortedRequest = http.request(new URL('/api/gemini/identify-stamp', baseUrl), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        'X-App-Token': token
+      }
+    });
+    abortedRequest.on('error', () => {});
+    abortedRequest.end(payload);
+    await providerStarted;
+    abortedRequest.destroy();
+
+    const whileBusy = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+      body: payload
+    });
+    assert.equal(whileBusy.status, 429);
+    assert.equal((await whileBusy.json()).code, 'GEMINI_BUSY');
+
+    finishFirstProviderCall();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const afterSettled = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+      body: payload
+    });
+    assert.equal(afterSettled.status, 200);
+    assert.equal(providerCalls, 2);
+  } finally {
+    await stopTestServer(server);
+  }
+});
