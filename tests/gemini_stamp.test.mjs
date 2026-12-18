@@ -393,7 +393,7 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
     await page.fill('#gemini-hint-input', 'űr');
     await page.click('#gemini-analyze-btn');
     await page.waitForFunction(
-      () => document.getElementById('gemini-modal-status')?.textContent?.includes('nem használható HTTP fejlécben')
+      () => document.getElementById('gemini-modal-status')?.textContent?.includes('A token formátuma hibás')
     );
     // An invalid Unicode header value must not be cached; the next attempt prompts again.
     await page.click('#gemini-analyze-btn');
