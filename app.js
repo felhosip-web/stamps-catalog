@@ -4272,6 +4272,8 @@ function renderGeminiResultPanel(result, rawJson, model) {
   panel.hidden = false;
 }
 
+let geminiAccessToken = '';
+
 async function runGeminiIdentify() {
   if (state.geminiInFlight) return;
   const statusEl = $('gemini-modal-status');
@@ -4285,6 +4287,15 @@ async function runGeminiIdentify() {
   if (!state.geminiFrontBlob) {
     setColnectStatusBanner(statusEl, 'warn', 'Először tölts fel vagy fotózz egy előlapi bélyegképet.');
     return;
+  }
+
+  if (!geminiAccessToken) {
+    const enteredToken = window.prompt('Add meg a Bélyegtár szerver-hozzáférési tokenjét. A token csak a jelenlegi oldal-munkamenet memóriájában marad:');
+    if (!enteredToken || !enteredToken.trim()) {
+      setColnectStatusBanner(statusEl, 'warn', 'A Gemini felismeréshez szerver-hozzáférési token szükséges.');
+      return;
+    }
+    geminiAccessToken = enteredToken.trim();
   }
 
   state.geminiInFlight = true;
@@ -4304,7 +4315,8 @@ async function runGeminiIdentify() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Accept: 'application/json'
+        Accept: 'application/json',
+        'X-App-Token': geminiAccessToken
       },
       body: JSON.stringify({
         frontImage: frontPayload,
