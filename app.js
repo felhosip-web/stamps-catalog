@@ -4295,7 +4295,17 @@ async function runGeminiIdentify() {
       setColnectStatusBanner(statusEl, 'warn', 'A Gemini felismeréshez szerver-hozzáférési token szükséges.');
       return;
     }
-    geminiAccessToken = enteredToken.trim();
+    const candidateToken = enteredToken.trim();
+    try {
+      // Validate the exact header value before caching it; malformed ByteString
+      // values must not become a sticky in-memory token.
+      new Headers({ 'X-App-Token': candidateToken });
+    } catch {
+      geminiAccessToken = '';
+      setColnectStatusBanner(statusEl, 'warn', 'A megadott token nem használható HTTP fejlécben. Ellenőrizd, majd próbáld újra.');
+      return;
+    }
+    geminiAccessToken = candidateToken;
   }
 
   state.geminiInFlight = true;
