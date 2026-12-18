@@ -59,7 +59,10 @@ export async function createApp(options: CreateAppOptions = {}) {
   const GEMINI_IP_WINDOW_MS = 60_000;
   const GEMINI_IP_MAX_REQUESTS = 5;
   const GEMINI_DAILY_MAX_REQUESTS = 30;
-  const GEMINI_MIN_INTERVAL_MS = 10_000;
+  const configuredGeminiInterval = Number(envSource.GEMINI_MIN_INTERVAL_MS);
+  const GEMINI_MIN_INTERVAL_MS = Number.isFinite(configuredGeminiInterval) && configuredGeminiInterval >= 0
+    ? Math.min(60_000, configuredGeminiInterval)
+    : 10_000;
   const GEMINI_MAX_CONCURRENT = 1;
 
   function rejectGeminiAuth(req: Request, res: Response): boolean {
