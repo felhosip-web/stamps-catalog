@@ -53,7 +53,8 @@ export async function createApp(options: CreateAppOptions = {}) {
   const distDir = options.distDir || path.resolve(rootDir, 'dist');
 
   let lastUpstreamCallAt = 0;
-  const geminiIpWindows = new Map<string, { startedAt: number; count: number }>();
+  let lastGeminiCallAt = 0;
+  const geminiIpWindows = new Map<string, number[]>();
   const geminiDailyUsage = new Map<string, { day: string; count: number }>();
   let geminiInFlight = 0;
   const GEMINI_IP_WINDOW_MS = 60_000;
@@ -84,14 +85,9 @@ export async function createApp(options: CreateAppOptions = {}) {
   function enforceGeminiLimits(req: Request, res: Response): boolean {
     const now = Date.now();
     const ip = req.socket.remoteAddress || 'unknown';
-    const window = geminiIpWindows.get(ip);
-    if (window && now - window.startedAt < GEMINI_IP_WINDOW_MS && window.count >= GEMINI_IP_MAX_REQUESTS) {
-      res.setHeader('Retry-After', String(Math.ceil((GEMINI_IP_WINDOW_MS - (now - window.startedAt)) / 1000)));
-      res.status(429).json({ error: 'Túl sok felismerési kérés erről a hálózatról. Próbáld később.', code: 'GEMINI_IP_RATE_LIMIT' });
-      return true;
-    }
-    if (!window || now - window.startedAt >= GEMINI_IP_WINDOW_MS) geminiIpWindows.set(ip, { startedAt: now, count: 1 });
-    else window.count += 1;
+    const recentIpRequests = (geminiIpWindows.get(ip) || []).filter(
+      (timestamp) => now - timestamp < GEMINI_IP_WINDOW_MS
+    );
 
     const tokenHash = createHash('sha256').update(String(req.get('x-app-token') || '')).digest('hex');
     const day = new Date().toISOString().slice(0, 10);
@@ -101,16 +97,30 @@ export async function createApp(options: CreateAppOptions = {}) {
       return true;
     }
 
-    if (now - lastUpstreamCallAt < GEMINI_MIN_INTERVAL_MS) {
-      res.setHeader('Retry-After', String(Math.ceil((GEMINI_MIN_INTERVAL_MS - (now - lastUpstreamCallAt)) / 1000)));
+    if (now - lastGeminiCallAt < GEMINI_MIN_INTERVAL_MS) {
+      res.setHeader('Retry-After', String(Math.ceil((GEMINI_MIN_INTERVAL_MS - (now - lastGeminiCallAt)) / 1000)));
       res.status(429).json({ error: 'Kérlek várj néhány másodpercet a következő felismerés előtt.', code: 'GEMINI_REQUEST_INTERVAL' });
+      return true;
+    }
+    if (recentIpRequests.length >= GEMINI_IP_MAX_REQUESTS) {
+      const retryAfterMs = GEMINI_IP_WINDOW_MS - (now - recentIpRequests[0]);
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+      res.status(429).json({ error: 'Túl sok felismerési kérés erről a hálózatról. Próbáld később.', code: 'GEMINI_IP_RATE_LIMIT' });
       return true;
     }
     if (geminiInFlight >= GEMINI_MAX_CONCURRENT) {
       res.status(429).json({ error: 'Már folyamatban van egy Gemini felismerés.', code: 'GEMINI_BUSY' });
       return true;
     }
-    lastUpstreamCallAt = now;
+    recentIpRequests.push(now);
+    geminiIpWindows.set(ip, recentIpRequests);
+    // Bound stale peer entries so a long-running process cannot accumulate them forever.
+    for (const [peer, timestamps] of geminiIpWindows) {
+      const active = timestamps.filter((timestamp) => now - timestamp < GEMINI_IP_WINDOW_MS);
+      if (active.length) geminiIpWindows.set(peer, active);
+      else geminiIpWindows.delete(peer);
+    }
+    lastGeminiCallAt = now;
     geminiInFlight += 1;
     if (!usage || usage.day !== day) geminiDailyUsage.set(tokenHash, { day, count: 1 });
     else usage.count += 1;
@@ -433,13 +443,19 @@ export async function createApp(options: CreateAppOptions = {}) {
       if (rejectGeminiAuth(req, res)) return;
       if (enforceGeminiLimits(req, res)) return;
       let slotReleased = false;
+      let providerStarted = false;
       const releaseSlot = () => {
         if (slotReleased) return;
         slotReleased = true;
         geminiInFlight = Math.max(0, geminiInFlight - 1);
       };
-      res.on('finish', releaseSlot);
-      res.on('close', releaseSlot);
+      res.locals.releaseGeminiSlot = releaseSlot;
+      res.locals.markGeminiProviderStarted = () => { providerStarted = true; };
+      req.on('aborted', () => {
+        // A body upload that aborts before provider admission must not leak the slot.
+        // Once provider work starts, its own finally block owns slot release.
+        if (!providerStarted) releaseSlot();
+      });
       next();
     },
     (req: Request, res: Response, next: NextFunction) => {
@@ -448,6 +464,7 @@ export async function createApp(options: CreateAppOptions = {}) {
           next();
           return;
         }
+        res.locals.releaseGeminiSlot?.();
         const typedErr = err as { type?: string; status?: number; statusCode?: number };
         if (typedErr?.type === 'entity.too.large' || typedErr?.status === 413 || typedErr?.statusCode === 413) {
           res.status(413).json({
@@ -465,6 +482,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     async (req: Request, res: Response) => {
       const config = getGeminiConfigFromEnv(envSource);
       if (!config.configured) {
+        res.locals.releaseGeminiSlot?.();
         res.status(503).json({
           error: 'A GEMINI_API_KEY nincs beállítva a szerveren. Add meg a Settings > Secrets panelen.',
           code: 'GEMINI_NOT_CONFIGURED'
@@ -476,6 +494,7 @@ export async function createApp(options: CreateAppOptions = {}) {
         ? (req.body as Record<string, unknown>)
         : null;
       if (!body || !body.frontImage) {
+        res.locals.releaseGeminiSlot?.();
         res.status(400).json({
           error: 'Legalább egy előlapi bélyegfotó szükséges a felismeréshez.',
           code: 'GEMINI_INVALID_IMAGE'
@@ -483,6 +502,7 @@ export async function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
+      res.locals.markGeminiProviderStarted?.();
       try {
         const output = await identifyStampWithGemini({
           frontImage: body.frontImage as { dataBase64?: unknown; mimeType?: unknown },
@@ -520,6 +540,9 @@ export async function createApp(options: CreateAppOptions = {}) {
           error: mapped.message,
           code: mapped.code
         });
+      } finally {
+        // Do not release on response close: the provider call/retry may still be running.
+        res.locals.releaseGeminiSlot?.();
       }
     }
   );
