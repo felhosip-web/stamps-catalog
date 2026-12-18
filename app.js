@@ -4337,7 +4337,8 @@ async function runGeminiIdentify() {
 
     const data = await resp.json();
     if (!resp.ok) {
-      const tone = data.code === 'GEMINI_NOT_CONFIGURED' ? 'warn' : 'error';
+      if (resp.status === 401) geminiAccessToken = '';
+      const tone = data.code === 'GEMINI_NOT_CONFIGURED' || data.code === 'GEMINI_ACCESS_NOT_CONFIGURED' ? 'warn' : 'error';
       setColnectStatusBanner(statusEl, tone, data.error || 'A Gemini felismerés sikertelen.');
       return;
     }
