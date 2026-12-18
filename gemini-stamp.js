@@ -443,9 +443,8 @@ export async function identifyStampWithGemini({
           mime_type: 'application/json',
           schema: STAMP_RECOGNITION_SCHEMA
         },
-        store: false,
-        timeout_ms: timeoutMs
-      });
+        store: false
+      }, { timeout_ms: timeoutMs });
       lastError = null;
       break;
     } catch (err) {
