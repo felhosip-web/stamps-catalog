@@ -477,6 +477,27 @@
           </div>
 
           <div class="settings-stack">
+            <article class="settings-card catalog-sync-card" aria-labelledby="heading-catalog-sync">
+              <div class="card-heading-row">
+                <h2 id="heading-catalog-sync" class="card-heading">Távoli katalógus</h2>
+                <button type="button" id="catalog-sync-btn" class="btn btn-primary" aria-describedby="catalog-sync-status">Sync</button>
+              </div>
+              <p class="helper-text">
+                A helyi katalógus offline is használható. A Sync a központi Cloudflare R2 katalógushoz kapcsolódik a szerveren keresztül; az R2 hozzáférési kulcsai nem kerülnek a böngészőbe.
+              </p>
+              <p id="catalog-sync-status" class="catalog-sync-status status-line" role="status" aria-live="polite">
+                Helyi mód aktív. A távoli katalógushoz nem történt még csatlakozás.
+              </p>
+              <div id="catalog-sync-credentials" class="catalog-sync-credentials" hidden>
+                <div class="form-field">
+                  <label for="catalog-sync-token" class="field-label">Szinkronizációs hozzáférési token</label>
+                  <input type="password" id="catalog-sync-token" class="input" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="256" placeholder="Add meg a szinkronizációs tokent" />
+                </div>
+                <p class="muted-text">
+                  Ez az alkalmazás hozzáférési tokenje, nem Cloudflare R2 Access Key vagy Secret. Csak az aktuális oldal-munkamenet memóriájában marad; újratöltés után ismét megadható.
+                </p>
+              </div>
+            </article>
             <article class="settings-card">
               <h2 class="card-heading">Exportálás (biztonsági mentés)</h2>
               <p class="helper-text">

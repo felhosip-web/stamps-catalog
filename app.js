@@ -69,6 +69,7 @@ import {
   formatYearSpan
 } from './atlas-grouping.js';
 import { APP_VERSION } from './version.js';
+import { mountCatalogSyncUI } from './catalog-sync-client.js';
 
 const VERSION_PLACEHOLDER = '__' + 'APP_VERSION' + '__';
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
@@ -5939,6 +5940,7 @@ async function bootstrap() {
   initPwa();
   updateOnlineStatus();
   bindEvents();
+  mountCatalogSyncUI();
 
   try {
     await openDB();
