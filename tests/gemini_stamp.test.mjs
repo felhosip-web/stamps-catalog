@@ -264,6 +264,15 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
       model: STAMP_RECOGNITION_MODEL
     });
 
+    // Missing application token is rejected before JSON parsing.
+    const unauthorizedRes = await fetch(`${confSrv.baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } })
+    });
+    assert.equal(unauthorizedRes.status, 401);
+    assert.equal((await unauthorizedRes.json()).code, 'GEMINI_UNAUTHORIZED');
+
     // Invalid JSON
     const badJsonRes = await fetch(`${confSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
