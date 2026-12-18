@@ -182,6 +182,7 @@ test('GEM-04: identifyStampWithGemini sends Structured Outputs payload and retri
   assert.equal(calls, 2);
   assert.equal(capturedArgs.model, STAMP_RECOGNITION_MODEL);
   assert.equal(capturedArgs.store, false);
+  assert.equal(capturedArgs.timeout_ms, 60_000);
   assert.equal(capturedArgs.response_format.type, 'text');
   assert.equal(capturedArgs.response_format.mime_type, 'application/json');
   assert.deepEqual(capturedArgs.response_format.schema, STAMP_RECOGNITION_SCHEMA);
@@ -522,4 +523,110 @@ test('GEM-08: a disconnected client does not release the Gemini slot before prov
   } finally {
     await stopTestServer(server);
   }
+});
+
+
+test('GEM-09: Gemini provider timeout is bounded and releases the single-flight slot', async () => {
+  let providerCalls = 0;
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSyTIMEOUTTESTKEY000000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({
+      interactions: { create: async (args) => {
+        providerCalls += 1;
+        assert.equal(args.timeout_ms, 60_000);
+        if (providerCalls === 1) throw Object.assign(new Error('provider deadline exceeded'), { name: 'TimeoutError', code: 'ETIMEDOUT' });
+        return { output_text: '{}' };
+      } }
+    })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  const payload = JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } });
+  try {
+    const timedOut = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Token': token }, body: payload
+    });
+    assert.equal(timedOut.status, 504);
+    assert.equal((await timedOut.json()).code, 'GEMINI_PROVIDER_TIMEOUT');
+    const recovered = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Token': token }, body: payload
+    });
+    assert.equal(recovered.status, 200);
+    assert.equal(providerCalls, 2);
+  } finally { await stopTestServer(server); }
+});
+
+test('GEM-10: malformed access tokens are rejected before body parsing', async () => {
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSyTOKENFORMATTESTKEY000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({ interactions: { create: async () => ({ output_text: '{}' }) } })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  try {
+    for (const invalid of ['short', 'bad token value 12345678901234567890', 'line\\nbreak-123456789012345678901234']) {
+      const response = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Token': invalid }, body: '{invalid'
+      });
+      assert.equal(response.status, 401);
+      assert.equal((await response.json()).code, 'GEMINI_UNAUTHORIZED');
+    }
+    const valid = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+      body: JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } })
+    });
+    assert.equal(valid.status, 200);
+  } finally { await stopTestServer(server); }
+});
+
+test('GEM-11: slow incomplete body does not reserve Gemini provider concurrency', async () => {
+  let providerCalls = 0;
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSySLOWBODYTESTKEY000000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({ interactions: { create: async () => {
+      providerCalls += 1; return { output_text: '{}' };
+    } } })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  const payload = JSON.stringify({ frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' } });
+  const slowRequest = http.request(new URL('/api/gemini/identify-stamp', baseUrl), {
+    method: 'POST', headers: {
+      'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) + 100, 'X-App-Token': token
+    }
+  });
+  slowRequest.on('error', () => {});
+  try {
+    slowRequest.write(payload.slice(0, 10));
+    const valid = await fetch(`${baseUrl}/api/gemini/identify-stamp`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Token': token }, body: payload
+    });
+    assert.equal(valid.status, 200);
+    assert.equal(providerCalls, 1);
+  } finally { slowRequest.destroy(); await stopTestServer(server); }
+});
+
+test('GEM-12: declared oversized Gemini request is rejected without provider admission', async () => {
+  const app = await createApp({
+    env: { GEMINI_API_KEY: 'AIzaSyOVERSIZETESTKEY00000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
+    production: true,
+    geminiClientFactory: () => ({ interactions: { create: async () => ({ output_text: '{}' }) } })
+  });
+  const { server, baseUrl } = await startTestServer(app);
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const request = http.request(new URL('/api/gemini/identify-stamp', baseUrl), {
+        method: 'POST', headers: {
+          'Content-Type': 'application/json', 'Content-Length': String(12 * 1024 * 1024 + 1), 'X-App-Token': token
+        }
+      }, (incoming) => {
+        let data = ''; incoming.setEncoding('utf8');
+        incoming.on('data', (chunk) => { data += chunk; });
+        incoming.on('end', () => resolve({ status: incoming.statusCode, body: JSON.parse(data) }));
+      });
+      request.on('error', reject); request.end(' ');
+    });
+    assert.equal(response.status, 413);
+    assert.equal(response.body.code, 'GEMINI_PAYLOAD_TOO_LARGE');
+  } finally { await stopTestServer(server); }
 });

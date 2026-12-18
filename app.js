@@ -4296,9 +4296,12 @@ async function runGeminiIdentify() {
       return;
     }
     const candidateToken = enteredToken.trim();
+    if (!/^[A-Za-z0-9_-]{32,256}$/.test(candidateToken)) {
+      geminiAccessToken = '';
+      setColnectStatusBanner(statusEl, 'warn', 'A token formátuma hibás. Illessz be a Railway-en beállított teljes, legalább 32 karakteres token értéket.');
+      return;
+    }
     try {
-      // Validate the exact header value before caching it; malformed ByteString
-      // values must not become a sticky in-memory token.
       new Headers({ 'X-App-Token': candidateToken });
     } catch {
       geminiAccessToken = '';
