@@ -210,7 +210,7 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
 
     const idRes = await fetch(`${unconfSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
       body: JSON.stringify({
         frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' }
       })
@@ -224,8 +224,9 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
 
   // 2. Configured environment with mocked clientFactory
   const secretKey = 'AIzaSySUPERSECRETEXPRESSKEY1111';
+  const token = 'test-access-token-32-characters-minimum';
   const confApp = await createApp({
-    env: { GEMINI_API_KEY: secretKey },
+    env: { GEMINI_API_KEY: secretKey, BELYEGTAR_ACCESS_TOKEN: token },
     production: true,
     geminiClientFactory: (apiKey) => {
       assert.equal(apiKey, secretKey);
@@ -309,7 +310,7 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
   const pw = await import(PLAYWRIGHT_CORE);
   const chromium = pw.chromium || pw.default.chromium;
   const app = await createApp({
-    env: { GEMINI_API_KEY: 'AIzaSyE2ETESTKEY0000000000' },
+    env: { GEMINI_API_KEY: 'AIzaSyE2ETESTKEY0000000000', BELYEGTAR_ACCESS_TOKEN: 'e2e-access-token-32-characters-minimum' },
     production: true,
     distDir: path.resolve(process.cwd(), 'dist'),
     geminiClientFactory: () => ({
@@ -341,6 +342,7 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
     browser = await chromium.launch({ executablePath: CHROMIUM_EXEC, headless: true });
     const context = await browser.newContext({ viewport: { width: 320, height: 740 } });
     const page = await context.newPage();
+    page.on('dialog', (dialog) => dialog.accept('e2e-access-token-32-characters-minimum'));
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
     // No horizontal overflow at 320px on main screen with new AI felismerés button
