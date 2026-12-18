@@ -23,15 +23,15 @@ The browser prompts for the application token on the first recognition request. 
 - Constant-time token comparison using `timingSafeEqual`.
 - Missing/short server token fails closed with HTTP 503.
 - Missing or invalid client token returns HTTP 401.
-- Per-process IP ceiling: 5 requests per rolling 60-second window.
+- Per-process IP ceiling: 5 accepted requests per rolling 60-second window; each peer's recent timestamps are retained until they expire.
 - Per-token daily ceiling: 30 accepted recognition requests per UTC day.
-- Minimum interval between accepted requests: 10 seconds by default.
-- Maximum concurrent Gemini recognition requests: 1.
+- Minimum interval between accepted Gemini requests: 10 seconds by default; Colnect uses an independent pacing timestamp.
+- Maximum concurrent Gemini recognition requests: 1; the slot remains occupied until provider work (including retries) settles, even if the client disconnects.
 - JSON body parser is reached only after token verification and quota checks.
 - Client-supplied forwarding headers are not used to derive the IP; the socket peer address is used.
 
 ## Important limitations
-- IP and daily counters are in-memory and reset on process restart. They are not globally consistent across multiple Railway instances. For this single-user deployment this is a useful abuse/cost barrier, not a billing-grade quota.
+- IP and daily counters, Gemini request spacing, and the single-flight counter are process-local in-memory controls. They reset on process restart and are not globally consistent across multiple Railway instances; two instances can admit requests concurrently and each can independently satisfy its interval. For this single-user deployment these are useful abuse/cost barriers, not billing-grade quotas.
 - The socket peer IP may be the reverse proxy address in some hosting configurations. If so, the IP ceiling may apply to all clients behind that proxy. Do not trust arbitrary `X-Forwarded-For` values without configuring Express proxy trust to the known hosting proxy.
 - A 30/day application quota cannot cap costs caused by another leaked Google key. Configure API key restrictions and provider-side quotas/budget alerts in Google Cloud/AI Studio.
 - The browser access token is a shared bearer secret. Anyone who obtains it can use the recognition API within the configured limits. Rotate it immediately if exposed.
