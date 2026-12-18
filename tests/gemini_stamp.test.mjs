@@ -210,14 +210,14 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
 
     const idRes = await fetch(`${unconfSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' }
       })
     });
     assert.equal(idRes.status, 503);
     const idBody = await idRes.json();
-    assert.equal(idBody.code, 'GEMINI_NOT_CONFIGURED');
+    assert.equal(idBody.code, 'GEMINI_ACCESS_NOT_CONFIGURED');
   } finally {
     await stopTestServer(unconfSrv.server);
   }
