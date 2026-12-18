@@ -28,6 +28,7 @@ const VALID_1X1_PNG_BYTES = Buffer.from(VALID_1X1_PNG_BASE64, 'base64');
 // Minimal valid JPEG SOI header + padding bytes
 const VALID_JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
 const VALID_JPEG_BASE64 = VALID_JPEG_BYTES.toString('base64');
+const token = 'test-access-token-32-characters-minimum';
 
 function startTestServer(app) {
   return new Promise((resolve) => {
@@ -224,7 +225,6 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
 
   // 2. Configured environment with mocked clientFactory
   const secretKey = 'AIzaSySUPERSECRETEXPRESSKEY1111';
-  const token = 'test-access-token-32-characters-minimum';
   const confApp = await createApp({
     env: { GEMINI_API_KEY: secretKey, BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
     production: true,
