@@ -210,7 +210,7 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
 
     const idRes = await fetch(`${unconfSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
       body: JSON.stringify({
         frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' }
       })
@@ -226,7 +226,7 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
   const secretKey = 'AIzaSySUPERSECRETEXPRESSKEY1111';
   const token = 'test-access-token-32-characters-minimum';
   const confApp = await createApp({
-    env: { GEMINI_API_KEY: secretKey, BELYEGTAR_ACCESS_TOKEN: token },
+    env: { GEMINI_API_KEY: secretKey, BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
     production: true,
     geminiClientFactory: (apiKey) => {
       assert.equal(apiKey, secretKey);
@@ -267,7 +267,7 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
     // Invalid JSON
     const badJsonRes = await fetch(`${confSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
       body: '{invalid'
     });
     assert.equal(badJsonRes.status, 400);
@@ -275,7 +275,7 @@ test('GEM-05: Express /api/gemini/status and /api/gemini/identify-stamp endpoint
     // Spoofed SVG image
     const badImgRes = await fetch(`${confSrv.baseUrl}/api/gemini/identify-stamp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-App-Token': token },
       body: JSON.stringify({
         frontImage: { dataBase64: Buffer.from('<svg></svg>').toString('base64'), mimeType: 'image/png' }
       })
@@ -310,7 +310,7 @@ test('GEM-06: Playwright E2E modal flow, zero API key inputs, JSON viewer, form 
   const pw = await import(PLAYWRIGHT_CORE);
   const chromium = pw.chromium || pw.default.chromium;
   const app = await createApp({
-    env: { GEMINI_API_KEY: 'AIzaSyE2ETESTKEY0000000000', BELYEGTAR_ACCESS_TOKEN: 'e2e-access-token-32-characters-minimum' },
+    env: { GEMINI_API_KEY: 'AIzaSyE2ETESTKEY0000000000', BELYEGTAR_ACCESS_TOKEN: 'e2e-access-token-32-characters-minimum', GEMINI_MIN_INTERVAL_MS: '0' },
     production: true,
     distDir: path.resolve(process.cwd(), 'dist'),
     geminiClientFactory: () => ({
