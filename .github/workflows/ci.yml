@@ -31,4 +31,4 @@ jobs:
       - name: Production build
         run: bun run build
       - name: Unit and integration tests
-        run: node --import tsx --test tests/*.test.mjs
+        run: node --import tsx --test --test-concurrency=1 tests/*.test.mjs
