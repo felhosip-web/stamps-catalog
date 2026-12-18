@@ -144,6 +144,7 @@ test('GEM-04: identifyStampWithGemini sends Structured Outputs payload and retri
 
   let calls = 0;
   let capturedArgs = null;
+  let capturedOptions = null;
   const result = await identifyStampWithGemini({
     frontImage: { dataBase64: VALID_1X1_PNG_BASE64, mimeType: 'image/png' },
     backImage: { dataBase64: VALID_JPEG_BASE64, mimeType: 'image/jpeg' },
@@ -151,9 +152,10 @@ test('GEM-04: identifyStampWithGemini sends Structured Outputs payload and retri
     env: { GEMINI_API_KEY: 'AIzaSyFAKEUNITTESTKEY987654' },
     clientFactory: () => ({
       interactions: {
-        create: async (args) => {
+        create: async (args, options) => {
           calls += 1;
           capturedArgs = args;
+          capturedOptions = options;
           if (calls === 1) {
             throw Object.assign(new Error('Temporary backend error'), { status: 500 });
           }
@@ -182,7 +184,8 @@ test('GEM-04: identifyStampWithGemini sends Structured Outputs payload and retri
   assert.equal(calls, 2);
   assert.equal(capturedArgs.model, STAMP_RECOGNITION_MODEL);
   assert.equal(capturedArgs.store, false);
-  assert.equal(capturedArgs.timeout_ms, 60_000);
+  assert.equal(capturedOptions.timeout_ms, 60_000);
+  assert.equal(Object.hasOwn(capturedArgs, 'timeout_ms'), false);
   assert.equal(capturedArgs.response_format.type, 'text');
   assert.equal(capturedArgs.response_format.mime_type, 'application/json');
   assert.deepEqual(capturedArgs.response_format.schema, STAMP_RECOGNITION_SCHEMA);
@@ -532,9 +535,10 @@ test('GEM-09: Gemini provider timeout is bounded and releases the single-flight 
     env: { GEMINI_API_KEY: 'AIzaSyTIMEOUTTESTKEY000000', BELYEGTAR_ACCESS_TOKEN: token, GEMINI_MIN_INTERVAL_MS: '0' },
     production: true,
     geminiClientFactory: () => ({
-      interactions: { create: async (args) => {
+      interactions: { create: async (args, options) => {
         providerCalls += 1;
-        assert.equal(args.timeout_ms, 60_000);
+        assert.equal(options.timeout_ms, 60_000);
+        assert.equal(Object.hasOwn(args, 'timeout_ms'), false);
         if (providerCalls === 1) throw Object.assign(new Error('provider deadline exceeded'), { name: 'TimeoutError', code: 'ETIMEDOUT' });
         return { output_text: '{}' };
       } }
