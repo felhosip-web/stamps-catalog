@@ -1,4 +1,5 @@
 import express from 'express';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,6 +53,66 @@ export async function createApp(options: CreateAppOptions = {}) {
   const distDir = options.distDir || path.resolve(rootDir, 'dist');
 
   let lastUpstreamCallAt = 0;
+  const geminiIpWindows = new Map<string, { startedAt: number; count: number }>();
+  const geminiDailyUsage = new Map<string, { day: string; count: number }>();
+  let geminiInFlight = 0;
+  const GEMINI_IP_WINDOW_MS = 60_000;
+  const GEMINI_IP_MAX_REQUESTS = 5;
+  const GEMINI_DAILY_MAX_REQUESTS = 30;
+  const GEMINI_MIN_INTERVAL_MS = 10_000;
+  const GEMINI_MAX_CONCURRENT = 1;
+
+  function rejectGeminiAuth(req: Request, res: Response): boolean {
+    const expected = String(envSource.BELYEGTAR_ACCESS_TOKEN || '');
+    const supplied = String(req.get('x-app-token') || '');
+    if (expected.length < 32) {
+      res.status(503).json({ error: 'A BELYEGTAR_ACCESS_TOKEN nincs megfelelően beállítva a szerveren.', code: 'GEMINI_ACCESS_NOT_CONFIGURED' });
+      return true;
+    }
+    const a = Buffer.from(expected);
+    const b = Buffer.from(supplied);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Érvénytelen vagy hiányzó alkalmazás-hozzáférési token.', code: 'GEMINI_UNAUTHORIZED' });
+      return true;
+    }
+    return false;
+  }
+
+  function enforceGeminiLimits(req: Request, res: Response): boolean {
+    const now = Date.now();
+    const ip = req.socket.remoteAddress || 'unknown';
+    const window = geminiIpWindows.get(ip);
+    if (window && now - window.startedAt < GEMINI_IP_WINDOW_MS && window.count >= GEMINI_IP_MAX_REQUESTS) {
+      res.setHeader('Retry-After', String(Math.ceil((GEMINI_IP_WINDOW_MS - (now - window.startedAt)) / 1000)));
+      res.status(429).json({ error: 'Túl sok felismerési kérés erről a hálózatról. Próbáld később.', code: 'GEMINI_IP_RATE_LIMIT' });
+      return true;
+    }
+    if (!window || now - window.startedAt >= GEMINI_IP_WINDOW_MS) geminiIpWindows.set(ip, { startedAt: now, count: 1 });
+    else window.count += 1;
+
+    const tokenHash = createHash('sha256').update(String(req.get('x-app-token') || '')).digest('hex');
+    const day = new Date().toISOString().slice(0, 10);
+    const usage = geminiDailyUsage.get(tokenHash);
+    if (usage?.day === day && usage.count >= GEMINI_DAILY_MAX_REQUESTS) {
+      res.status(429).json({ error: 'A napi 30 felismerési keret elfogyott.', code: 'GEMINI_DAILY_QUOTA' });
+      return true;
+    }
+    if (!usage || usage.day !== day) geminiDailyUsage.set(tokenHash, { day, count: 1 });
+    else usage.count += 1;
+
+    if (now - lastUpstreamCallAt < GEMINI_MIN_INTERVAL_MS) {
+      res.setHeader('Retry-After', String(Math.ceil((GEMINI_MIN_INTERVAL_MS - (now - lastUpstreamCallAt)) / 1000)));
+      res.status(429).json({ error: 'Kérlek várj néhány másodpercet a következő felismerés előtt.', code: 'GEMINI_REQUEST_INTERVAL' });
+      return true;
+    }
+    if (geminiInFlight >= GEMINI_MAX_CONCURRENT) {
+      res.status(429).json({ error: 'Már folyamatban van egy Gemini felismerés.', code: 'GEMINI_BUSY' });
+      return true;
+    }
+    lastUpstreamCallAt = now;
+    geminiInFlight += 1;
+    return false;
+  }
 
   function checkRateLimit(minIntervalMs: number): number {
     if (minIntervalMs <= 0) return 0;
@@ -366,6 +427,12 @@ export async function createApp(options: CreateAppOptions = {}) {
   app.post(
     '/api/gemini/identify-stamp',
     (req: Request, res: Response, next: NextFunction) => {
+      if (rejectGeminiAuth(req, res)) return;
+      if (enforceGeminiLimits(req, res)) return;
+      res.on('close', () => { if (!res.writableEnded) geminiInFlight = Math.max(0, geminiInFlight - 1); });
+      next();
+    },
+    (req: Request, res: Response, next: NextFunction) => {
       geminiJsonParser(req, res, (err: unknown) => {
         if (!err) {
           next();
@@ -386,6 +453,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       });
     },
     async (req: Request, res: Response) => {
+      res.on('finish', () => { geminiInFlight = Math.max(0, geminiInFlight - 1); });
       const config = getGeminiConfigFromEnv(envSource);
       if (!config.configured) {
         res.status(503).json({
