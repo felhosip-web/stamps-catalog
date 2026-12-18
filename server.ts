@@ -1,4 +1,5 @@
 import express from 'express';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,7 +19,8 @@ import {
   getGeminiConfigFromEnv,
   identifyStampWithGemini,
   mapGeminiError,
-  sanitizeGeminiErrorMessage
+  sanitizeGeminiErrorMessage,
+  parseValidatedBase64Image
 } from './gemini-stamp.js';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +54,98 @@ export async function createApp(options: CreateAppOptions = {}) {
   const distDir = options.distDir || path.resolve(rootDir, 'dist');
 
   let lastUpstreamCallAt = 0;
+  let lastGeminiCallAt = 0;
+  const geminiIpWindows = new Map<string, number[]>();
+  const geminiDailyUsage = new Map<string, { day: string; count: number }>();
+  let geminiInFlight = 0;
+  const GEMINI_IP_WINDOW_MS = 60_000;
+  const GEMINI_IP_MAX_REQUESTS = 5;
+  const GEMINI_DAILY_MAX_REQUESTS = 30;
+  const configuredGeminiInterval = Number(envSource.GEMINI_MIN_INTERVAL_MS);
+  const GEMINI_MIN_INTERVAL_MS = Number.isFinite(configuredGeminiInterval) && configuredGeminiInterval >= 0
+    ? Math.min(60_000, configuredGeminiInterval)
+    : 10_000;
+  const GEMINI_MAX_CONCURRENT = 1;
+
+  const GEMINI_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+  const GEMINI_BODY_LIMIT_BYTES = 12 * 1024 * 1024;
+  const GEMINI_BODY_TIMEOUT_MS = 30_000;
+
+  function rejectGeminiAuth(req: Request, res: Response): boolean {
+    const expected = String(envSource.BELYEGTAR_ACCESS_TOKEN || '');
+    const supplied = String(req.get('x-app-token') || '');
+    if (!GEMINI_TOKEN_PATTERN.test(expected)) {
+      res.status(503).json({ error: 'A BELYEGTAR_ACCESS_TOKEN formátuma hibás vagy nincs beállítva a szerveren.', code: 'GEMINI_ACCESS_NOT_CONFIGURED' });
+      return true;
+    }
+    if (!GEMINI_TOKEN_PATTERN.test(supplied)) {
+      res.status(401).json({ error: 'Érvénytelen vagy hiányzó alkalmazás-hozzáférési token.', code: 'GEMINI_UNAUTHORIZED' });
+      return true;
+    }
+    const a = Buffer.from(expected, 'ascii');
+    const b = Buffer.from(supplied, 'ascii');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Érvénytelen vagy hiányzó alkalmazás-hozzáférési token.', code: 'GEMINI_UNAUTHORIZED' });
+      return true;
+    }
+    return false;
+  }
+
+  // Authenticated attempts count toward the per-peer abuse ceiling, but do not
+  // reserve provider concurrency or consume the daily accepted-call quota.
+  function recordGeminiRequestAttempt(req: Request, res: Response): boolean {
+    const now = Date.now();
+    const ip = req.socket.remoteAddress || 'unknown';
+    const recent = (geminiIpWindows.get(ip) || []).filter(
+      (timestamp) => now - timestamp < GEMINI_IP_WINDOW_MS
+    );
+    if (recent.length >= GEMINI_IP_MAX_REQUESTS) {
+      const retryAfterMs = GEMINI_IP_WINDOW_MS - (now - recent[0]);
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+      res.status(429).json({ error: 'Túl sok felismerési kérés erről a hálózatról. Próbáld később.', code: 'GEMINI_IP_RATE_LIMIT' });
+      return true;
+    }
+    recent.push(now);
+    geminiIpWindows.set(ip, recent);
+    for (const [peer, timestamps] of geminiIpWindows) {
+      const active = timestamps.filter((timestamp) => now - timestamp < GEMINI_IP_WINDOW_MS);
+      if (active.length) geminiIpWindows.set(peer, active);
+      else geminiIpWindows.delete(peer);
+    }
+    return false;
+  }
+
+  // Synchronous check-and-increment is atomic within this Node process.
+  // Called only after the complete body and both images have been validated.
+  function acquireGeminiSlot(req: Request, res: Response): (() => void) | null {
+    const now = Date.now();
+    const tokenHash = createHash('sha256').update(String(req.get('x-app-token') || '')).digest('hex');
+    const day = new Date().toISOString().slice(0, 10);
+    const usage = geminiDailyUsage.get(tokenHash);
+    if (usage?.day === day && usage.count >= GEMINI_DAILY_MAX_REQUESTS) {
+      res.status(429).json({ error: 'A napi 30 felismerési keret elfogyott.', code: 'GEMINI_DAILY_QUOTA' });
+      return null;
+    }
+    if (now - lastGeminiCallAt < GEMINI_MIN_INTERVAL_MS) {
+      res.setHeader('Retry-After', String(Math.ceil((GEMINI_MIN_INTERVAL_MS - (now - lastGeminiCallAt)) / 1000)));
+      res.status(429).json({ error: 'Kérlek várj néhány másodpercet a következő felismerés előtt.', code: 'GEMINI_REQUEST_INTERVAL' });
+      return null;
+    }
+    if (geminiInFlight >= GEMINI_MAX_CONCURRENT) {
+      res.status(429).json({ error: 'Már folyamatban van egy Gemini felismerés.', code: 'GEMINI_BUSY' });
+      return null;
+    }
+    geminiInFlight += 1;
+    lastGeminiCallAt = now;
+    if (!usage || usage.day !== day) geminiDailyUsage.set(tokenHash, { day, count: 1 });
+    else usage.count += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      geminiInFlight = Math.max(0, geminiInFlight - 1);
+    };
+  }
 
   function checkRateLimit(minIntervalMs: number): number {
     if (minIntervalMs <= 0) return 0;
@@ -366,7 +460,39 @@ export async function createApp(options: CreateAppOptions = {}) {
   app.post(
     '/api/gemini/identify-stamp',
     (req: Request, res: Response, next: NextFunction) => {
+      if (rejectGeminiAuth(req, res)) return;
+      if (recordGeminiRequestAttempt(req, res)) return;
+
+      let bodyTimedOut = false;
+      const contentLength = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLength) && contentLength > GEMINI_BODY_LIMIT_BYTES) {
+        res.status(413).json({
+          error: 'A feltöltött képek összesített mérete meghaladja a megengedett határt (12 MB).',
+          code: 'GEMINI_PAYLOAD_TOO_LARGE'
+        });
+        return;
+      }
+
+      const socket = req.socket;
+      socket.setTimeout(GEMINI_BODY_TIMEOUT_MS, () => {
+        bodyTimedOut = true;
+        if (!res.headersSent) {
+          res.status(408).json({
+            error: 'A kérés feltöltése túllépte a 30 másodperces inaktivitási időkorlátot.',
+            code: 'GEMINI_BODY_TIMEOUT'
+          });
+          res.once('finish', () => socket.destroy());
+        }
+        req.resume();
+      });
+      res.once('finish', () => socket.setTimeout(0));
+      res.locals.isGeminiBodyTimedOut = () => bodyTimedOut;
+      next();
+    },
+    (req: Request, res: Response, next: NextFunction) => {
       geminiJsonParser(req, res, (err: unknown) => {
+        if (res.locals.isGeminiBodyTimedOut?.()) return;
+        req.socket.setTimeout(0);
         if (!err) {
           next();
           return;
@@ -405,7 +531,21 @@ export async function createApp(options: CreateAppOptions = {}) {
         });
         return;
       }
+      try {
+        parseValidatedBase64Image(body.frontImage as { dataBase64?: unknown; mimeType?: unknown }, 'előlapi kép');
+        if (body.backImage) {
+          parseValidatedBase64Image(body.backImage as { dataBase64?: unknown; mimeType?: unknown }, 'hátoldali kép');
+        }
+      } catch (err) {
+        res.status(400).json({
+          error: sanitizeGeminiErrorMessage(err, config.apiKey),
+          code: 'GEMINI_INVALID_IMAGE'
+        });
+        return;
+      }
 
+      const releaseSlot = acquireGeminiSlot(req, res);
+      if (!releaseSlot) return;
       try {
         const output = await identifyStampWithGemini({
           frontImage: body.frontImage as { dataBase64?: unknown; mimeType?: unknown },
@@ -414,14 +554,17 @@ export async function createApp(options: CreateAppOptions = {}) {
           env: envSource,
           clientFactory: options.geminiClientFactory
         });
-        res.json({
-          ok: true,
-          model: output.model,
-          hasBackImage: output.hasBackImage,
-          result: output.result,
-          rawJson: output.rawJson
-        });
+        if (!res.headersSent && !res.destroyed) {
+          res.json({
+            ok: true,
+            model: output.model,
+            hasBackImage: output.hasBackImage,
+            result: output.result,
+            rawJson: output.rawJson
+          });
+        }
       } catch (err) {
+        if (res.headersSent || res.destroyed) return;
         const typedErr = err as { code?: string };
         if (typedErr?.code === 'GEMINI_NOT_CONFIGURED') {
           res.status(503).json({
@@ -430,19 +573,22 @@ export async function createApp(options: CreateAppOptions = {}) {
           });
           return;
         }
-        const safeMsg = sanitizeGeminiErrorMessage(err, config.apiKey);
-        if (/Hiányzó|tartalma üres|érvénytelen base64|üres bináris|6 MB határt|nem támogatott képformátum|MIME-típusa nem egyezik/i.test(safeMsg)) {
-          res.status(400).json({
-            error: safeMsg,
-            code: 'GEMINI_INVALID_IMAGE'
+        if (typedErr?.code === 'GEMINI_PROVIDER_TIMEOUT') {
+          res.status(504).json({
+            error: 'A Gemini szolgáltatás nem válaszolt a megengedett időn belül. Próbáld újra később.',
+            code: 'GEMINI_PROVIDER_TIMEOUT'
           });
           return;
         }
+        const safeMsg = sanitizeGeminiErrorMessage(err, config.apiKey);
+        if (/Hiányzó|tartalma üres|érvénytelen base64|üres bináris|6 MB határt|nem támogatott képformátum|MIME-típusa nem egyezik/i.test(safeMsg)) {
+          res.status(400).json({ error: safeMsg, code: 'GEMINI_INVALID_IMAGE' });
+          return;
+        }
         const mapped = mapGeminiError(err, config.apiKey);
-        res.status(mapped.status).json({
-          error: mapped.message,
-          code: mapped.code
-        });
+        res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+      } finally {
+        releaseSlot();
       }
     }
   );

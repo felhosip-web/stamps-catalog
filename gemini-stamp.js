@@ -423,6 +423,11 @@ export async function identifyStampWithGemini({
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
       });
 
+  const configuredTimeout = Number(env.GEMINI_PROVIDER_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout >= 10_000
+    ? Math.min(120_000, configuredTimeout)
+    : 60_000;
+
   let interaction = null;
   let lastError = null;
   const maxAttempts = 2;
@@ -439,11 +444,21 @@ export async function identifyStampWithGemini({
           schema: STAMP_RECOGNITION_SCHEMA
         },
         store: false
-      });
+      }, { timeout_ms: timeoutMs });
       lastError = null;
       break;
     } catch (err) {
       lastError = err;
+      const isTimeout = Boolean(err && typeof err === 'object' && (
+        /** @type {any} */ (err).name === 'TimeoutError' ||
+        /** @type {any} */ (err).name === 'AbortError' ||
+        /** @type {any} */ (err).code === 'ETIMEDOUT' ||
+        /** @type {any} */ (err).code === 'GEMINI_PROVIDER_TIMEOUT'
+      ));
+      if (isTimeout) {
+        /** @type {any} */ (lastError).code = 'GEMINI_PROVIDER_TIMEOUT';
+        break;
+      }
       const statusHint = Number(err && typeof err === 'object' && 'status' in err ? /** @type {any} */ (err).status : 0);
       const isRetryable = statusHint >= 500 || statusHint === 0;
       if (!isRetryable || attempt >= maxAttempts) break;

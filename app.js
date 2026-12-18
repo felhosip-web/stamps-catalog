@@ -4272,6 +4272,8 @@ function renderGeminiResultPanel(result, rawJson, model) {
   panel.hidden = false;
 }
 
+let geminiAccessToken = '';
+
 async function runGeminiIdentify() {
   if (state.geminiInFlight) return;
   const statusEl = $('gemini-modal-status');
@@ -4285,6 +4287,28 @@ async function runGeminiIdentify() {
   if (!state.geminiFrontBlob) {
     setColnectStatusBanner(statusEl, 'warn', 'Először tölts fel vagy fotózz egy előlapi bélyegképet.');
     return;
+  }
+
+  if (!geminiAccessToken) {
+    const enteredToken = window.prompt('Add meg a Bélyegtár szerver-hozzáférési tokenjét. A token csak a jelenlegi oldal-munkamenet memóriájában marad:');
+    if (!enteredToken || !enteredToken.trim()) {
+      setColnectStatusBanner(statusEl, 'warn', 'A Gemini felismeréshez szerver-hozzáférési token szükséges.');
+      return;
+    }
+    const candidateToken = enteredToken.trim();
+    if (candidateToken.split('').some((char) => char.charCodeAt(0) <= 0x1f || char.charCodeAt(0) === 0x7f) || !/^[A-Za-z0-9_-]{32,256}$/.test(candidateToken)) {
+      geminiAccessToken = '';
+      setColnectStatusBanner(statusEl, 'warn', 'A token formátuma hibás. Illessz be a Railway-en beállított teljes, legalább 32 karakteres token értéket.');
+      return;
+    }
+    try {
+      new Headers({ 'X-App-Token': candidateToken });
+    } catch {
+      geminiAccessToken = '';
+      setColnectStatusBanner(statusEl, 'warn', 'A megadott token nem használható HTTP fejlécben. Ellenőrizd, majd próbáld újra.');
+      return;
+    }
+    geminiAccessToken = candidateToken;
   }
 
   state.geminiInFlight = true;
@@ -4304,7 +4328,8 @@ async function runGeminiIdentify() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Accept: 'application/json'
+        Accept: 'application/json',
+        'X-App-Token': geminiAccessToken
       },
       body: JSON.stringify({
         frontImage: frontPayload,
@@ -4325,7 +4350,8 @@ async function runGeminiIdentify() {
 
     const data = await resp.json();
     if (!resp.ok) {
-      const tone = data.code === 'GEMINI_NOT_CONFIGURED' ? 'warn' : 'error';
+      if (resp.status === 401) geminiAccessToken = '';
+      const tone = data.code === 'GEMINI_NOT_CONFIGURED' || data.code === 'GEMINI_ACCESS_NOT_CONFIGURED' ? 'warn' : 'error';
       setColnectStatusBanner(statusEl, tone, data.error || 'A Gemini felismerés sikertelen.');
       return;
     }
