@@ -2,7 +2,7 @@ import express, { type Express, type Request, type Response } from 'express';
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
-const SQLITE_HEADER = Buffer.from('SQLite format 3\\0', 'ascii');
+const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
 const MAX_SQLITE_BYTES = 128 * 1024 * 1024;
 
 export interface CatalogSyncConfig {
@@ -21,7 +21,7 @@ export function getCatalogSyncConfig(env: Record<string, string | undefined>): C
   const secretAccessKey = String(env.R2_SECRET_ACCESS_KEY || '');
   const bucket = String(env.R2_BUCKET_NAME || '').trim();
   const accessToken = String(env.CATALOG_SYNC_ACCESS_TOKEN || '');
-  const endpoint = String(env.R2_ENDPOINT || (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '')).replace(/\\/$/, '');
+  const endpoint = String(env.R2_ENDPOINT || (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '')).replace(/\/$/, '');
   const configured = Boolean(accountId && accessKeyId && secretAccessKey && bucket && endpoint && TOKEN_PATTERN.test(accessToken));
   return { configured, accessToken, accountId, accessKeyId, secretAccessKey, bucket, endpoint };
 }
@@ -53,7 +53,7 @@ export class R2StorageProvider {
     const url = new URL(`${this.config.endpoint}/${encodePath(this.config.bucket)}/${encodePath(key)}`);
     const payloadHash = sha256(body || Buffer.alloc(0));
     const now = new Date();
-    const amzDate = now.toISOString().replace(/[:-]|\\.\\d{3}/g, '');
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
     const dateStamp = amzDate.slice(0, 8);
     const headers: Record<string, string> = {
       host: url.host,
@@ -62,10 +62,10 @@ export class R2StorageProvider {
       ...extraHeaders
     };
     const signedNames = Object.keys(headers).map((name) => name.toLowerCase()).sort();
-    const canonicalHeaders = signedNames.map((name) => `${name}:${headers[name].trim().replace(/\\s+/g, ' ')}\\n`).join('');
-    const canonicalRequest = [method, url.pathname, url.searchParams.toString(), canonicalHeaders, signedNames.join(';'), payloadHash].join('\\n');
+    const canonicalHeaders = signedNames.map((name) => `${name}:${headers[name].trim().replace(/\s+/g, ' ')}\n`).join('');
+    const canonicalRequest = [method, url.pathname, url.searchParams.toString(), canonicalHeaders, signedNames.join(';'), payloadHash].join('\n');
     const scope = `${dateStamp}/auto/s3/aws4_request`;
-    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonicalRequest)].join('\\n');
+    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonicalRequest)].join('\n');
     const kDate = hmac(`AWS4${this.config.secretAccessKey}`, dateStamp);
     const kRegion = hmac(kDate, 'auto');
     const kService = hmac(kRegion, 's3');
@@ -212,7 +212,7 @@ export function registerCatalogSyncRoutes(
       return;
     }
     const recordCountHeader = String(req.get('x-catalog-record-count') || '');
-    if (!/^(0|[1-9]\\d{0,6})$/.test(recordCountHeader)) {
+    if (!/^(0|[1-9]\d{0,6})$/.test(recordCountHeader)) {
       res.status(400).json({ code: 'CATALOG_SYNC_INVALID_RECORD_COUNT', message: 'Hiányzó vagy érvénytelen rekorddarabszám.' });
       return;
     }
