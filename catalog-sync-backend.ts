@@ -475,8 +475,10 @@ export function registerCatalogSyncRoutes(
       let totalBytes = 0;
       for (const entry of index.images) {
         if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id || entry.id.length > 200 ||
-          typeof entry.stampUuid !== 'string' || !entry.stampUuid || entry.stampUuid.length > 128 ||
-          !['front', 'back'].includes(entry.side) || !SHA256_PATTERN.test(String(entry.sha256 || '')) ||
+          typeof entry.stampUuid !== 'string' || !CATALOG_SYNC_UUID_PATTERN.test(entry.stampUuid) ||
+          typeof entry.stampId !== 'string' || !entry.stampId || entry.stampId.length > 200 ||
+          !['front', 'back'].includes(entry.side) || !['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(entry.mimeType) ||
+          !SHA256_PATTERN.test(String(entry.sha256 || '')) ||
           !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > MAX_CATALOG_IMAGE_BYTES) {
           res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index egyik képrekordja érvénytelen.' });
           return;
