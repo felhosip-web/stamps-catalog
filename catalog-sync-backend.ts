@@ -165,6 +165,7 @@ const MAX_CATALOG_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_CATALOG_IMAGES = 5000;
 const MAX_CATALOG_IMAGE_INDEX_BYTES = 20 * 1024 * 1024;
 const MAX_CATALOG_IMAGE_TOTAL_BYTES = 1024 * 1024 * 1024;
+const IMAGE_INDEX_VERIFY_TIMEOUT_MS = 15 * 60 * 1000;
 const CATALOG_SYNC_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -442,7 +443,7 @@ export function registerCatalogSyncRoutes(
       next();
     });
   }, async (req: Request, res: Response) => {
-    const deadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
+    const deadline = AbortSignal.timeout(IMAGE_INDEX_VERIFY_TIMEOUT_MS);
     try {
       const syncId = String(req.params.syncId || '');
       if (!CATALOG_SYNC_UUID_PATTERN.test(syncId)) {
