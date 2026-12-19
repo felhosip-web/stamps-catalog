@@ -94,13 +94,100 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     return { ok: true, data: payload };
   }
 
+  async function uploadImageAssets(snapshot, { onProgress = null, signal = null } = {}) {
+    if (!snapshot || !Array.isArray(snapshot.imageRecords) || !snapshot.imageIndex) {
+      return { ok: false, code: 'CATALOG_SYNC_IMAGE_SNAPSHOT_INVALID' };
+    }
+    if (!globalThis.crypto?.randomUUID) {
+      return { ok: false, code: 'CATALOG_SYNC_CRYPTO_UNAVAILABLE' };
+    }
+    const status = await request(STATUS_ENDPOINT, { method: 'GET', signal });
+    if (!status.ok) return status;
+    const parentVersion = Number(status.data.activeVersion || 0);
+    const parentEtag = typeof status.data.etag === 'string' ? status.data.etag : '';
+    if (!Number.isSafeInteger(parentVersion) || parentVersion < 0) {
+      return { ok: false, code: 'CATALOG_SYNC_STATUS_INVALID' };
+    }
+
+    const syncId = globalThis.crypto.randomUUID();
+    const images = [];
+    let uploadedBytes = 0;
+    const totalBytes = snapshot.imageRecords.reduce((sum, item) => sum + (Number(item.size) || item.blob?.size || 0), 0);
+    for (let index = 0; index < snapshot.imageRecords.length; index += 1) {
+      if (signal?.aborted) return { ok: false, code: 'CATALOG_SYNC_ABORTED', syncId };
+      const image = snapshot.imageRecords[index];
+      if (!(image?.blob instanceof Blob) || !/^[a-f0-9]{64}$/.test(String(image.sha256 || ''))) {
+        return { ok: false, code: 'CATALOG_SYNC_IMAGE_SNAPSHOT_INVALID', syncId };
+      }
+      const result = await request(`/api/catalog-sync/images/${syncId}/${image.sha256}`, {
+        method: 'POST',
+        body: image.blob,
+        signal,
+        headers: {
+          'Content-Type': image.mimeType || image.blob.type || 'application/octet-stream',
+          'x-catalog-parent-version': String(parentVersion),
+          'x-catalog-parent-etag': parentEtag
+        }
+      });
+      if (!result.ok) return { ...result, syncId, uploadedImages: images.length, uploadedBytes };
+      images.push({
+        id: image.id,
+        stampUuid: image.stampUuid,
+        stampId: image.stampId,
+        side: image.side,
+        mimeType: result.data.mimeType,
+        size: result.data.bytes,
+        sha256: result.data.sha256,
+        objectKey: result.data.objectKey
+      });
+      uploadedBytes += result.data.bytes;
+      try {
+        onProgress?.({
+          stage: 'images-upload',
+          completed: index + 1,
+          total: snapshot.imageRecords.length,
+          uploadedBytes,
+          totalBytes
+        });
+      } catch {}
+    }
+
+    const indexPayload = {
+      format: 'belyegtar-image-index',
+      version: 1,
+      images
+    };
+    const indexResult = await request(`/api/catalog-sync/image-index/${syncId}`, {
+      method: 'POST',
+      body: JSON.stringify(indexPayload),
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-catalog-parent-version': String(parentVersion),
+        'x-catalog-parent-etag': parentEtag
+      }
+    });
+    if (!indexResult.ok) return { ...indexResult, syncId, uploadedImages: images.length, uploadedBytes };
+    return {
+      ok: true,
+      data: {
+        ...indexResult.data,
+        parentVersion,
+        parentEtag,
+        uploadedImages: images.length,
+        uploadedBytes
+      }
+    };
+  }
+
   return {
     setAccessToken,
     clearAccessToken,
     hasAccessToken: () => Boolean(accessToken),
     probeAvailability,
     checkStatus: () => request(STATUS_ENDPOINT, { method: 'GET' }),
-    sync: () => request(SYNC_ENDPOINT, { method: 'POST' })
+    sync: () => request(SYNC_ENDPOINT, { method: 'POST' }),
+    uploadImageAssets
   };
 }
 
@@ -210,6 +297,7 @@ export function mountCatalogSyncUI({ documentRef = globalThis.document, fetchImp
     runSync,
     setStatus,
     hasAccessToken: () => client.hasAccessToken(),
-    exportLocalSnapshot: exportCatalogSqliteSnapshot
+    exportLocalSnapshot: exportCatalogSqliteSnapshot,
+    uploadImageAssets: client.uploadImageAssets
   };
 }
