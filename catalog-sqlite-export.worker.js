@@ -247,6 +247,8 @@ async function buildSnapshot() {
     });
 
     const sqliteBytes = writer.finalize();
+    // Free the WASM database before creating the immutable Blob copy.
+    writer.close();
     const databaseBlob = new Blob([sqliteBytes], { type: 'application/vnd.sqlite3' });
     const imageIndexBlob = new Blob([JSON.stringify({
       format: 'belyegtar-image-index',
