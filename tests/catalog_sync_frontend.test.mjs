@@ -157,3 +157,13 @@ test('SYNC-FE-12: reports cancellation when response JSON parsing is interrupted
   const result = await client.uploadImageAssets({ imageRecords: [], imageIndex: {} }, { signal: controller.signal });
   assert.deepEqual(result, { ok: false, code: 'CATALOG_SYNC_ABORTED' });
 });
+
+test('SYNC-FE-13: reports probe network failures without referencing request-only options', async () => {
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => { throw new Error('offline'); }
+  });
+  assert.deepEqual(await client.probeAvailability(), {
+    ok: false,
+    code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE'
+  });
+});
