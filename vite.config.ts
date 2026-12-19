@@ -46,6 +46,11 @@ function resolveBuildAppVersion(): string {
     'index.html',
     'manifest.json',
     'app.js',
+    'catalog-sync-client.js',
+    'catalog-db-constants.js',
+    'catalog-sqlite-schema.js',
+    'catalog-sqlite-export.js',
+    'catalog-sqlite-export.worker.js',
     'colnect-client.js',
     'db.js',
     'dnd.js',
@@ -118,6 +123,11 @@ export default defineConfig(() => {
           const hasWorkerAsset = builtAssets.some((p: string) => /^\.\/assets\/zip-worker-.*\.js$/.test(p));
           if (!hasWorkerAsset) {
             throw new Error('Vite build did not emit bundled zip-worker-*.js under dist/assets/.');
+          }
+          const hasSqliteWorkerAsset = builtAssets.some((p: string) => /catalog-sqlite-export\.worker-.*\.js$/.test(p));
+          const hasSqliteWasmAsset = builtAssets.some((p: string) => /sql-wasm-browser-.*\.wasm$/.test(p));
+          if (!hasSqliteWorkerAsset || !hasSqliteWasmAsset) {
+            throw new Error('Vite build did not emit the SQLite export worker and its WebAssembly asset.');
           }
 
           for (const file of ['manifest.json', 'version.js']) {
