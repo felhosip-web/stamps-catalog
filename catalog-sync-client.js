@@ -1,3 +1,4 @@
+import { exportCatalogSqliteSnapshot } from './catalog-sqlite-export.js';
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const STATUS_ENDPOINT = '/api/catalog-sync/status';
 const SYNC_ENDPOINT = '/api/catalog-sync/run';
@@ -204,5 +205,11 @@ export function mountCatalogSyncUI({ documentRef = globalThis.document, fetchImp
   });
 
   // Credentials are deliberately memory-only. After a reload the app remains local-first.
-  return { client, runSync, setStatus, hasAccessToken: () => client.hasAccessToken() };
+  return {
+    client,
+    runSync,
+    setStatus,
+    hasAccessToken: () => client.hasAccessToken(),
+    exportLocalSnapshot: exportCatalogSqliteSnapshot
+  };
 }
