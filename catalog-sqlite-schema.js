@@ -17,7 +17,6 @@ export function createCatalogSqliteWriter(SQL) {
       key TEXT PRIMARY KEY NOT NULL,
       value_json TEXT NOT NULL
     );
-    CREATE INDEX idx_catalog_stamps_uuid ON catalog_stamps(uuid);
     PRAGMA user_version = ${CATALOG_SQLITE_SCHEMA_VERSION};
     BEGIN IMMEDIATE;
   `);
