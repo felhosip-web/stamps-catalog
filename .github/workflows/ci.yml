@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "feature/catalog-sync-pipeline"]
   push:
-    branches: [main, "security/**", "feature/catalog-sync-pipeline"]
+    branches: [main, "security/**", "feature/catalog-sync-pipeline", "feature/catalog-image-assets"]
 
 permissions:
   contents: read
