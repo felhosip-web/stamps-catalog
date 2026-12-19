@@ -126,3 +126,44 @@ test('SYNC-FE-10: a replacement token supersedes the previously cached token', a
   assert.equal((await client.sync()).ok, true);
   assert.equal(authorization, `Bearer ${replacement}`);
 });
+
+
+test('SYNC-FE-11: reports cancellation when an authenticated fetch rejects', async () => {
+  const controller = new AbortController();
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    }
+  });
+  client.setAccessToken(VALID_TOKEN);
+  const result = await client.uploadImageAssets({ imageRecords: [], imageIndex: {} }, { signal: controller.signal });
+  assert.deepEqual(result, { ok: false, code: 'CATALOG_SYNC_ABORTED' });
+});
+
+test('SYNC-FE-12: reports cancellation when response JSON parsing is interrupted', async () => {
+  const controller = new AbortController();
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        controller.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+    })
+  });
+  client.setAccessToken(VALID_TOKEN);
+  const result = await client.uploadImageAssets({ imageRecords: [], imageIndex: {} }, { signal: controller.signal });
+  assert.deepEqual(result, { ok: false, code: 'CATALOG_SYNC_ABORTED' });
+});
+
+test('SYNC-FE-13: reports probe network failures without referencing request-only options', async () => {
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => { throw new Error('offline'); }
+  });
+  assert.deepEqual(await client.probeAvailability(), {
+    ok: false,
+    code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE'
+  });
+});
