@@ -71,7 +71,15 @@ async function buildSnapshot() {
     const imagesStore = transaction.objectStore(CATALOG_IMAGES_STORE);
     const metaStore = transaction.objectStore(CATALOG_META_STORE);
 
-    await new Promise((resolve, reject) => {
+    const transactionDone = new Promise((resolve, reject) => {
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error || new Error('Az IndexedDB-pillanatkép nem zárult le.'));
+      transaction.onerror = () => {
+        // The abort event owns the final rejection.
+      };
+    });
+
+    const cursorDone = new Promise((resolve, reject) => {
       let stampsDone = false;
       let imagesDone = false;
       let metaDone = false;
@@ -165,21 +173,15 @@ async function buildSnapshot() {
       };
       sequenceRequest.onerror = () => fail(sequenceRequest.error || new Error('A sorszám-vízjel olvasása sikertelen.'));
 
-      transaction.onabort = () => {
+      transaction.addEventListener('abort', () => {
         if (!settled) {
           settled = true;
           reject(transaction.error || new Error('A konzisztens IndexedDB-pillanatkép megszakadt.'));
         }
-      };
-      transaction.onerror = () => {
-        // The abort handler owns the final rejection.
-      };
+      }, { once: true });
     });
 
-    await new Promise((resolve, reject) => {
-      transaction.oncomplete = resolve;
-      transaction.onabort = () => reject(transaction.error || new Error('Az IndexedDB-pillanatkép nem zárult le.'));
-    });
+    await Promise.all([cursorDone, transactionDone]);
 
     if (!sequenceFound) {
       // Older or partially migrated databases must not silently reset the monotonic ID watermark.
