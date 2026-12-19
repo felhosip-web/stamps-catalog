@@ -4,6 +4,8 @@ import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
 const MAX_SQLITE_BYTES = 128 * 1024 * 1024;
+const R2_REQUEST_TIMEOUT_MS = 15_000;
+const SYNC_TOTAL_TIMEOUT_MS = 45_000;
 
 export interface CatalogSyncConfig {
   configured: boolean;
@@ -50,12 +52,15 @@ function encodePath(value: string): string {
 }
 
 export class R2StorageProvider {
-  constructor(
-    private readonly config: CatalogSyncConfig,
-    private readonly fetchImpl: typeof fetch = globalThis.fetch
-  ) {}
+  private readonly config: CatalogSyncConfig;
+  private readonly fetchImpl: typeof fetch;
 
-  private async request(method: string, key: string, body?: Buffer, extraHeaders: Record<string, string> = {}) {
+  constructor(config: CatalogSyncConfig, fetchImpl: typeof fetch = globalThis.fetch) {
+    this.config = config;
+    this.fetchImpl = fetchImpl;
+  }
+
+  private async request(method: string, key: string, body?: Buffer, extraHeaders: Record<string, string> = {}, parentSignal?: AbortSignal) {
     const url = new URL(`${this.config.endpoint}/${encodePath(this.config.bucket)}/${encodePath(key)}`);
     const payloadHash = sha256(body || Buffer.alloc(0));
     const now = new Date();
@@ -84,24 +89,27 @@ export class R2StorageProvider {
       method,
       headers: outgoing,
       body: body ? new Uint8Array(body) : undefined,
-      redirect: 'error'
+      redirect: 'error',
+      signal: parentSignal
+        ? AbortSignal.any([parentSignal, AbortSignal.timeout(R2_REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(R2_REQUEST_TIMEOUT_MS)
     });
     return response;
   }
 
-  async get(key: string): Promise<{ body: Buffer; etag: string } | null> {
-    const response = await this.request('GET', key);
+  async get(key: string, signal?: AbortSignal): Promise<{ body: Buffer; etag: string } | null> {
+    const response = await this.request('GET', key, undefined, {}, signal);
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`R2_GET_FAILED_${response.status}`);
     const body = Buffer.from(await response.arrayBuffer());
     return { body, etag: String(response.headers.get('etag') || '').replace(/^"|"$/g, '') };
   }
 
-  async put(key: string, body: Buffer, contentType: string, condition?: { ifMatch?: string; ifNoneMatch?: boolean }): Promise<string> {
+  async put(key: string, body: Buffer, contentType: string, condition?: { ifMatch?: string; ifNoneMatch?: boolean }, signal?: AbortSignal): Promise<string> {
     const headers: Record<string, string> = { 'content-type': contentType };
     if (condition?.ifMatch) headers['if-match'] = `"${condition.ifMatch}"`;
     if (condition?.ifNoneMatch) headers['if-none-match'] = '*';
-    const response = await this.request('PUT', key, body, headers);
+    const response = await this.request('PUT', key, body, headers, signal);
     if (response.status === 412) throw new Error('CATALOG_SYNC_VERSION_CONFLICT');
     if (!response.ok) throw new Error(`R2_PUT_FAILED_${response.status}`);
     return String(response.headers.get('etag') || '').replace(/^"|"$/g, '');
@@ -184,6 +192,7 @@ export function registerCatalogSyncRoutes(
         canonicalFormat: 'sqlite',
         manifestFormat: 'json',
         activeVersion: manifest?.catalogVersion ?? null,
+        activeSyncId: manifest?.syncId ?? null,
         recordCount: manifest?.recordCount ?? 0,
         updatedAt: manifest?.updatedAt ?? null,
         etag: active?.etag || null,
@@ -211,8 +220,17 @@ export function registerCatalogSyncRoutes(
       if (active.length) syncIpWindows.set(peer, active);
       else syncIpWindows.delete(peer);
     }
+
+    // Reserve the only upload slot before reading any request bytes. This
+    // bounds aggregate in-memory upload buffering to one 128 MiB body.
+    if (syncInFlight) {
+      res.status(409).json({ code: 'CATALOG_SYNC_BUSY', message: 'Már folyamatban van egy katalógusszinkronizálás.' });
+      return;
+    }
+    syncInFlight = true;
     express.raw({ type: 'application/vnd.sqlite3', limit: MAX_SQLITE_BYTES })(req, res, (err) => {
       if (err) {
+        syncInFlight = false;
         const status = (err as { status?: number }).status === 413 ? 413 : 400;
         res.status(status).json({ code: status === 413 ? 'CATALOG_SYNC_PAYLOAD_TOO_LARGE' : 'CATALOG_SYNC_INVALID_PAYLOAD', message: status === 413 ? 'A SQLite adatbázis túllépi a 128 MiB korlátot.' : 'A SQLite adatbázis feltöltése nem olvasható.' });
         return;
@@ -220,28 +238,26 @@ export function registerCatalogSyncRoutes(
       next();
     });
   }, async (req: Request, res: Response) => {
-    if (syncInFlight) {
-      res.status(409).json({ code: 'CATALOG_SYNC_BUSY', message: 'Már folyamatban van egy katalógusszinkronizálás.' });
-      return;
-    }
-    const database = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    if (!database.length) {
-      res.status(400).json({ code: 'CATALOG_SYNC_EXPORT_REQUIRED', message: 'A kliensoldali IndexedDB → SQLite export még nincs bekötve. A helyi katalógus változatlan maradt.' });
-      return;
-    }
-    if (!isSqliteDatabase(database)) {
-      res.status(400).json({ code: 'CATALOG_SYNC_INVALID_SQLITE', message: 'A feltöltött fájl nem érvényes SQLite adatbázis.' });
-      return;
-    }
-    const recordCountHeader = String(req.get('x-catalog-record-count') || '');
-    if (!/^(0|[1-9]\d{0,6})$/.test(recordCountHeader)) {
-      res.status(400).json({ code: 'CATALOG_SYNC_INVALID_RECORD_COUNT', message: 'Hiányzó vagy érvénytelen rekorddarabszám.' });
-      return;
-    }
-    syncInFlight = true;
+    const syncDeadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
+    let manifestActivationAttempted = false;
     const syncId = randomUUID();
     try {
-      const active = await storage.get('catalog/manifest.json');
+      const database = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!database.length) {
+        res.status(400).json({ code: 'CATALOG_SYNC_EXPORT_REQUIRED', message: 'A kliensoldali IndexedDB → SQLite export még nincs bekötve. A helyi katalógus változatlan maradt.' });
+        return;
+      }
+      if (!isSqliteDatabase(database)) {
+        res.status(400).json({ code: 'CATALOG_SYNC_INVALID_SQLITE', message: 'A feltöltött fájl nem érvényes SQLite adatbázis.' });
+        return;
+      }
+      const recordCountHeader = String(req.get('x-catalog-record-count') || '');
+      if (!/^(0|[1-9]\\d{0,6})$/.test(recordCountHeader)) {
+        res.status(400).json({ code: 'CATALOG_SYNC_INVALID_RECORD_COUNT', message: 'Hiányzó vagy érvénytelen rekorddarabszám.' });
+        return;
+      }
+
+      const active = await storage.get('catalog/manifest.json', syncDeadline);
       const suppliedEtag = String(req.get('if-match') || '').replace(/^"|"$/g, '');
       if (active && (!suppliedEtag || suppliedEtag !== active.etag)) {
         res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus időközben megváltozott. Frissítsd az állapotot, majd indítsd újra a szinkronizálást.' });
@@ -258,26 +274,29 @@ export function registerCatalogSyncRoutes(
       }
       const version = (parentVersion || 0) + 1;
       const manifest = buildCatalogManifest({ version, parentVersion, database, recordCount: Number(recordCountHeader), syncId });
-      // Immutable per-sync object key prevents competing writers from overwriting
-      // the database referenced by a winning manifest.
       const finalKey = `catalog/versions/${version}/${syncId}/catalog.sqlite`;
-      await storage.put(finalKey, database, 'application/vnd.sqlite3');
-      const uploaded = await storage.get(finalKey);
+      await storage.put(finalKey, database, 'application/vnd.sqlite3', undefined, syncDeadline);
+      const uploaded = await storage.get(finalKey, syncDeadline);
       if (!uploaded || sha256(uploaded.body) !== manifest.database.sha256) {
         throw new Error('CATALOG_SYNC_CHECKSUM_MISMATCH');
       }
       manifest.database.key = finalKey;
       const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2));
-      await storage.put('catalog/manifest.json', manifestBody, 'application/json', active ? { ifMatch: active.etag } : { ifNoneMatch: true });
-      res.json({ ok: true, version, recordCount: manifest.recordCount, checksum: manifest.database.sha256, message: `A távoli katalógus sikeresen frissült (v${version}).` });
+      manifestActivationAttempted = true;
+      await storage.put('catalog/manifest.json', manifestBody, active ? { ifMatch: active.etag } as any : 'application/json' as any);
+      res.json({ ok: true, version, syncId, recordCount: manifest.recordCount, checksum: manifest.database.sha256, message: `A távoli katalógus sikeresen frissült (v${version}).` });
     } catch (err) {
-      const code = err instanceof Error && err.message === 'CATALOG_SYNC_VERSION_CONFLICT'
-        ? 'CATALOG_SYNC_VERSION_CONFLICT' : 'CATALOG_SYNC_STORAGE_ERROR';
-      res.status(code === 'CATALOG_SYNC_VERSION_CONFLICT' ? 409 : 502).json({
+      const isConflict = err instanceof Error && err.message === 'CATALOG_SYNC_VERSION_CONFLICT';
+      const code = isConflict ? 'CATALOG_SYNC_VERSION_CONFLICT'
+        : manifestActivationAttempted ? 'CATALOG_SYNC_OUTCOME_UNKNOWN' : 'CATALOG_SYNC_STORAGE_ERROR';
+      res.status(isConflict ? 409 : manifestActivationAttempted ? 503 : 502).json({
         code,
-        message: code === 'CATALOG_SYNC_VERSION_CONFLICT'
-          ? 'A távoli katalógus időközben megváltozott; a feltöltött verzió nem lett aktiválva.'
-          : 'A távoli katalógus mentése nem sikerült. Az aktív manifest változatlan maradt.'
+        syncId,
+        message: isConflict
+          ? 'A távoli katalógus időközben megváltozott; ez a verzió nem lett aktiválva.'
+          : manifestActivationAttempted
+            ? 'A manifest aktiválási válasza nem érkezett meg. Az eredmény bizonytalan; ellenőrizd az állapotot és az aktív syncId értékét az újrapróbálás előtt.'
+            : 'A távoli katalógus mentése nem sikerült az aktiválási kísérlet előtt.'
       });
     } finally {
       syncInFlight = false;
