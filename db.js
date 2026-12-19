@@ -5,14 +5,15 @@ import {
   prepareDuplicateCandidate
 } from './stamp-validation.js';
 import { assessImageSimilarity } from './image-similarity.js';
-
-const DB_NAME = 'BelyegtarDB';
-const DB_VERSION = 3;
-const STAMPS_STORE = 'stamps';
-const IMAGES_STORE = 'images';
-const META_STORE = 'meta';
-const META_SEQUENCE_KEY = 'sequence';
-const META_IMAGE_HASHES_KEY = 'imageHashes';
+import {
+  CATALOG_DB_NAME as DB_NAME,
+  CATALOG_DB_VERSION as DB_VERSION,
+  CATALOG_STAMPS_STORE as STAMPS_STORE,
+  CATALOG_IMAGES_STORE as IMAGES_STORE,
+  CATALOG_META_STORE as META_STORE,
+  CATALOG_META_SEQUENCE_KEY as META_SEQUENCE_KEY,
+  CATALOG_META_IMAGE_HASHES_KEY as META_IMAGE_HASHES_KEY
+} from './catalog-db-constants.js';
 
 const SETTINGS_KEY = 'belyegtar_settings_v1';
 const META_KEY = 'belyegtar_meta_v1';
