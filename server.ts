@@ -178,6 +178,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     const effectiveTimeoutMs = requestedTimeoutMs
       ? clampColnectTimeoutMs(requestedTimeoutMs, config.timeoutMs)
       : config.timeoutMs;
+
     const baseStatus = {
       provider: 'colnect',
       configured: config.configured,
@@ -357,6 +358,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       });
       return;
     }
+
     try {
       const item = await getColnectStampDetails({
         colnectId: idParam,
