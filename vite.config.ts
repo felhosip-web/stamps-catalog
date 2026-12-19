@@ -119,6 +119,11 @@ export default defineConfig(() => {
           if (!hasWorkerAsset) {
             throw new Error('Vite build did not emit bundled zip-worker-*.js under dist/assets/.');
           }
+          const hasSqliteWorkerAsset = builtAssets.some((p: string) => /catalog-sqlite-export\.worker-.*\.js$/.test(p));
+          const hasSqliteWasmAsset = builtAssets.some((p: string) => /sql-wasm-browser-.*\.wasm$/.test(p));
+          if (!hasSqliteWorkerAsset || !hasSqliteWasmAsset) {
+            throw new Error('Vite build did not emit the SQLite export worker and its WebAssembly asset.');
+          }
 
           for (const file of ['manifest.json', 'version.js']) {
             const src = path.resolve(rootDir, file);
