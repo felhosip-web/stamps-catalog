@@ -4,7 +4,6 @@ import { createCatalogSyncClient } from '../catalog-sync-client.js';
 
 const token = 'z'.repeat(48);
 const digest = 'a'.repeat(64);
-const syncId = '123e4567-e89b-42d3-a456-426614174000';
 
 function jsonResponse(data, status = 200) {
   return {
@@ -29,10 +28,13 @@ test('SYNC-FE-IMG-01: uploads image Blobs sequentially, then uploads an index us
       maxActiveUploads = Math.max(maxActiveUploads, activeUploads);
       await new Promise((resolve) => setTimeout(resolve, 2));
       activeUploads -= 1;
+      const parts = new URL(url, 'https://test.invalid').pathname.split('/');
+      const usedSyncId = parts.at(-2);
+      const usedDigest = parts.at(-1);
       return jsonResponse({
         ok: true,
         version: 5,
-        objectKey: `catalog/versions/5/${syncId}/images/${digest}.png`,
+        objectKey: `catalog/versions/5/${usedSyncId}/images/${usedDigest}.png`,
         sha256: digest,
         bytes: 4,
         mimeType: 'image/png'
@@ -41,11 +43,12 @@ test('SYNC-FE-IMG-01: uploads image Blobs sequentially, then uploads an index us
     if (url.includes('/image-index/')) {
       const payload = JSON.parse(options.body);
       assert.equal(payload.images.length, 2);
-      assert.equal(payload.images[0].objectKey, `catalog/versions/5/${syncId}/images/${digest}.png`);
+      const usedSyncId = new URL(url, 'https://test.invalid').pathname.split('/').at(-1);
+      assert.equal(payload.images[0].objectKey, `catalog/versions/5/${usedSyncId}/images/${digest}.png`);
       return jsonResponse({
         ok: true,
         version: 5,
-        objectKey: `catalog/versions/5/${syncId}/image-index.json`,
+        objectKey: `catalog/versions/5/${usedSyncId}/image-index.json`,
         sha256: 'b'.repeat(64),
         bytes: 512,
         imageCount: 2,
@@ -77,7 +80,8 @@ test('SYNC-FE-IMG-01: uploads image Blobs sequentially, then uploads an index us
   assert.equal(maxActiveUploads, 1);
   assert.equal(progress.length, 2);
   assert.equal(calls[0].url, '/api/catalog-sync/status');
-  assert.equal(calls.at(-1).url, `/api/catalog-sync/image-index/${syncId}`);
+  const usedSyncId = new URL(calls.find((call) => call.url.includes('/images/')).url, 'https://test.invalid').pathname.split('/').at(-2);
+  assert.equal(calls.at(-1).url, `/api/catalog-sync/image-index/${usedSyncId}`);
   for (const call of calls.slice(1)) {
     assert.equal(call.options.headers.Authorization, `Bearer ${token}`);
     assert.equal(call.url.includes(token), false);
