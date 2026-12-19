@@ -22,7 +22,7 @@ import {
   sanitizeGeminiErrorMessage,
   parseValidatedBase64Image
 } from './gemini-stamp.js';
-import { registerCatalogSyncRoutes } from './catalog-sync-backend.js';
+import { registerCatalogSyncRoutes } from './catalog-sync-backend.ts';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
