@@ -55,6 +55,7 @@ async function buildSnapshot() {
   let transaction;
   let recordCount = 0;
   let maxSeq = 0;
+  let observedMaxSeq = 0;
   let sequenceFound = false;
   const imageRows = [];
   const stampIds = new Set();
@@ -107,6 +108,11 @@ async function buildSnapshot() {
           }
           stampIds.add(id);
           stampUuids.add(uuid);
+          const sequenceMatch = /^B(\\d+)$/i.exec(id.trim());
+          if (sequenceMatch) {
+            const parsedSequence = Number(sequenceMatch[1]);
+            if (Number.isSafeInteger(parsedSequence)) observedMaxSeq = Math.max(observedMaxSeq, parsedSequence);
+          }
           recordCount += 1;
           if (recordCount % PROGRESS_INTERVAL === 0) {
             postProgress('stamps', recordCount, null);
@@ -178,6 +184,9 @@ async function buildSnapshot() {
     if (!sequenceFound) {
       // Older or partially migrated databases must not silently reset the monotonic ID watermark.
       throw new Error('Hiányzik a tartós sorszám-vízjel; előbb adatbázis-migráció szükséges.');
+    }
+    if (maxSeq < observedMaxSeq) {
+      throw new Error('A tartós sorszám-vízjel kisebb, mint a gyűjteményben található legnagyobb bélyegazonosító. Az export biztonsági okból leállt.');
     }
 
     writer.setMetadata('format', {
