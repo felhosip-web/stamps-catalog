@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildCatalogManifest, getCatalogSyncConfig, isSqliteDatabase, verifyCatalogSyncToken } from '../catalog-sync-backend.ts';
+import { buildCatalogManifest, getCatalogSyncConfig, isSqliteDatabase, R2StorageProvider, verifyCatalogSyncToken } from '../catalog-sync-backend.ts';
 
 const token = 'a'.repeat(48);
 
@@ -82,4 +82,22 @@ test('SYNC-BE-06: empty sync request is rejected and cannot be reported as succe
   });
   assert.equal(response.status, 400);
   assert.equal((await response.json()).code, 'CATALOG_SYNC_EXPORT_REQUIRED');
+});
+
+test('SYNC-BE-07: signs R2 writes server-side and includes conditional headers', async () => {
+  let captured;
+  const config = getCatalogSyncConfig({
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access-key', R2_SECRET_ACCESS_KEY: 'secret-key',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  });
+  const provider = new R2StorageProvider(config, async (url, init) => {
+    captured = { url: String(url), init };
+    return new Response(null, { status: 200, headers: { etag: '"etag-value"' } });
+  });
+  const etag = await provider.put('catalog/test.sqlite', Buffer.from('sqlite bytes'), 'application/vnd.sqlite3', { ifNoneMatch: true });
+  assert.equal(etag, 'etag-value');
+  assert.match(captured.url, /^https:\/\/account\.r2\.cloudflarestorage\.com\/catalog\/catalog\/test\.sqlite$/);
+  assert.match(captured.init.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=access-key\//);
+  assert.equal(captured.init.headers['if-none-match'], '*');
+  assert.equal(captured.init.redirect, 'error');
 });
