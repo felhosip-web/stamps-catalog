@@ -90,3 +90,22 @@ The local application remains IndexedDB-first and usable offline. No local recor
 2. This PR stays draft until the complete upload/download/restore path and tests are implemented.
 3. No production sync is enabled until Railway environment configuration and a controlled staging test are verified.
 4. Merge PR #3 first, then retarget/merge this PR into main after its own CI and review pass.
+
+## Repository schema findings (initial inspection)
+
+The existing local IndexedDB database is `BelyegtarDB`, currently schema version 3:
+- `stamps`: keyPath `id`; indexes include `uuid` (unique), `sorozatNeve`, `tipus`, `allapot`, `ev`, `modositva`.
+- `images`: keyPath `id`; indexes include `stampId` and `stampUuid`; records carry `stampUuid`, `stampId`, `side`, `blob`, MIME and optional image-fingerprint fields.
+- `meta`: keyPath `key`; includes the persistent `sequence` record with `maxSeq` and `updatedAt`, plus image-hash metadata.
+
+The collection's application settings and backup/change reminder metadata are also maintained through guarded localStorage helpers. They are not part of the same IndexedDB transaction and must not be mistaken for an atomic collection snapshot. Only collection-critical metadata belongs in the remote SQLite snapshot; device-local preferences (for example display and Colnect settings) should remain local unless a separate explicit product decision says otherwise.
+
+The current `getAllStamps()` and `getAllImages()` helpers open separate readonly transactions. They are unsuitable as-is for a consistent cross-store snapshot because a write could occur between those reads. The export implementation must add a dedicated snapshot reader using one readonly transaction spanning `stamps`, `images` and `meta`. Existing `importBatchInTransaction()` is a useful reference for image ownership normalization and monotonic sequence handling, but its merge-oriented semantics must not be reused blindly for a full restore.
+
+## Initial implementation decisions
+
+- Do not serialize device-local settings or access tokens into SQLite.
+- Preserve the local `maxSeq` watermark and merge it monotonically on restore; never lower it to the remote value.
+- Preserve image-fingerprint metadata where present, but recompute/verify the actual binary SHA-256 from the Blob bytes rather than trusting stored hash fields.
+- Use one consistent IndexedDB readonly transaction for all three stores; do not combine the current independent `getAllStamps()` / `getAllImages()` calls.
+- A full restore must be staged separately from the active stores. The current merge-oriented import helper is not yet evidence of all-or-nothing replacement safety for a remote snapshot.
