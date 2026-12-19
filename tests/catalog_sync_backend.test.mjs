@@ -125,8 +125,10 @@ test('SYNC-BE-09: upload slot is reserved before request-body buffering', async 
     R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
   }, async () => { throw new Error('R2 must not be contacted by incomplete uploads'); });
   const server = app.listen(0);
-  t.after(() => server.closeAllConnections());
-  t.after(() => server.close());
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
   await new Promise((resolve) => server.once('listening', resolve));
   const address = server.address();
   assert.ok(address && typeof address === 'object');
@@ -137,6 +139,7 @@ test('SYNC-BE-09: upload slot is reserved before request-body buffering', async 
       streamController.enqueue(Uint8Array.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]));
     }
   });
+  const firstRequestArrived = new Promise((resolve) => server.once('request', resolve));
   const first = fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' },
@@ -145,7 +148,7 @@ test('SYNC-BE-09: upload slot is reserved before request-body buffering', async 
     signal: controller.signal
   }).catch(() => undefined);
 
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await firstRequestArrived;
   const second = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' },
