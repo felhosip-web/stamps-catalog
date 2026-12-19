@@ -101,3 +101,58 @@ test('SYNC-BE-07: signs R2 writes server-side and includes conditional headers',
   assert.equal(captured.init.headers['if-none-match'], '*');
   assert.equal(captured.init.redirect, 'error');
 });
+
+
+test('SYNC-BE-08: every R2 request carries an abort deadline', async () => {
+  let captured;
+  const config = getCatalogSyncConfig({
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access-key', R2_SECRET_ACCESS_KEY: 'secret-key',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  });
+  const provider = new R2StorageProvider(config, async (_url, init) => {
+    captured = init;
+    return new Response(null, { status: 200, headers: { etag: '"bounded"' } });
+  });
+  await provider.get('catalog/manifest.json');
+  assert.ok(captured.signal instanceof AbortSignal);
+  assert.equal(captured.signal.aborted, false);
+});
+
+test('SYNC-BE-09: upload slot is reserved before request-body buffering', async (t) => {
+  const app = express();
+  registerCatalogSyncRoutes(app, {
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'key', R2_SECRET_ACCESS_KEY: 'secret',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  }, async () => { throw new Error('R2 must not be contacted by incomplete uploads'); });
+  const server = app.listen(0);
+  t.after(() => server.closeAllConnections());
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const controller = new AbortController();
+  const stream = new ReadableStream({
+    start(streamController) {
+      streamController.enqueue(Uint8Array.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]));
+    }
+  });
+  const first = fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' },
+    body: stream,
+    duplex: 'half',
+    signal: controller.signal
+  }).catch(() => undefined);
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const second = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' },
+    body: Buffer.alloc(0)
+  });
+  assert.equal(second.status, 409);
+  assert.equal((await second.json()).code, 'CATALOG_SYNC_BUSY');
+  controller.abort();
+  await first;
+});
