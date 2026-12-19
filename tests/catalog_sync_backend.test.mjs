@@ -24,7 +24,7 @@ test('SYNC-BE-02: validates tokens without timing-sensitive string comparison', 
   assert.equal(verifyCatalogSyncToken('', token), false);
 });
 
-test('SYNC-BE-03: accepts SQLite header and rejects arbitrary, truncated and oversized payloads', () => {
+test('SYNC-BE-03: accepts SQLite header and rejects arbitrary and truncated payloads', () => {
   const valid = Buffer.alloc(100);
   Buffer.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]).copy(valid);
   assert.equal(isSqliteDatabase(valid), true);
@@ -42,4 +42,44 @@ test('SYNC-BE-04: manifest identifies SQLite as canonical and includes content c
   assert.equal(manifest.database.bytes, 100);
   assert.match(manifest.database.sha256, /^[a-f0-9]{64}$/);
   assert.equal(manifest.recordCount, 27);
+});
+
+import express from 'express';
+import { registerCatalogSyncRoutes } from '../catalog-sync-backend.ts';
+
+test('SYNC-BE-05: status endpoint rejects unauthenticated requests without contacting R2', async (t) => {
+  const app = express();
+  let upstreamCalls = 0;
+  registerCatalogSyncRoutes(app, {
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'key', R2_SECRET_ACCESS_KEY: 'secret',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  }, async () => { upstreamCalls += 1; throw new Error('must not reach R2'); });
+  const server = app.listen(0);
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/status`);
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).code, 'CATALOG_SYNC_UNAUTHORIZED');
+  assert.equal(upstreamCalls, 0);
+});
+
+test('SYNC-BE-06: empty sync request is rejected and cannot be reported as success', async (t) => {
+  const app = express();
+  registerCatalogSyncRoutes(app, {
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'key', R2_SECRET_ACCESS_KEY: 'secret',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  }, async () => { throw new Error('empty export must not contact R2'); });
+  const server = app.listen(0);
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' }
+  });
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).code, 'CATALOG_SYNC_EXPORT_REQUIRED');
 });
