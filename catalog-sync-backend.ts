@@ -228,6 +228,9 @@ export function registerCatalogSyncRoutes(
       return;
     }
     syncInFlight = true;
+    req.once('close', () => {
+      if (!req.complete) syncInFlight = false;
+    });
     const uploadDeadline = setTimeout(() => req.destroy(), 60_000);
     express.raw({ type: 'application/vnd.sqlite3', limit: MAX_SQLITE_BYTES })(req, res, (err) => {
       clearTimeout(uploadDeadline);
