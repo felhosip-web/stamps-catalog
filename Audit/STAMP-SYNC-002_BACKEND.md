@@ -10,6 +10,8 @@ Storage: Cloudflare R2 through Railway only
 
 - Dedicated `CATALOG_SYNC_ACCESS_TOKEN`; it is independent from the Gemini application token and Gemini API key.
 - Constant-time token comparison after strict URL-safe token validation.
+- R2 endpoint must use HTTPS and a valid bucket name; redirects are rejected.
+- Authenticated sync POST requests are limited to five per IP per minute within each server process.
 - R2 credentials are read only from server environment variables. No secret is returned by API responses.
 - S3-compatible R2 requests are signed server-side with AWS Signature Version 4; redirects are rejected.
 - Authenticated `GET /api/catalog-sync/status` and `POST /api/catalog-sync/run`.
