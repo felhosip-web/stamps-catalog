@@ -22,6 +22,7 @@ import {
   sanitizeGeminiErrorMessage,
   parseValidatedBase64Image
 } from './gemini-stamp.js';
+import { registerCatalogSyncRoutes } from './catalog-sync-backend.js';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -177,7 +178,6 @@ export async function createApp(options: CreateAppOptions = {}) {
     const effectiveTimeoutMs = requestedTimeoutMs
       ? clampColnectTimeoutMs(requestedTimeoutMs, config.timeoutMs)
       : config.timeoutMs;
-
     const baseStatus = {
       provider: 'colnect',
       configured: config.configured,
@@ -357,7 +357,6 @@ export async function createApp(options: CreateAppOptions = {}) {
       });
       return;
     }
-
     try {
       const item = await getColnectStampDetails({
         colnectId: idParam,
@@ -537,8 +536,7 @@ export async function createApp(options: CreateAppOptions = {}) {
           parseValidatedBase64Image(body.backImage as { dataBase64?: unknown; mimeType?: unknown }, 'hátoldali kép');
         }
       } catch (err) {
-        res.status(400).json({
-          error: sanitizeGeminiErrorMessage(err, config.apiKey),
+        res.status(400).json({          error: sanitizeGeminiErrorMessage(err, config.apiKey),
           code: 'GEMINI_INVALID_IMAGE'
         });
         return;
@@ -592,6 +590,8 @@ export async function createApp(options: CreateAppOptions = {}) {
       }
     }
   );
+
+  registerCatalogSyncRoutes(app, envSource, fetchImpl);
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API végpont nem található.' });
