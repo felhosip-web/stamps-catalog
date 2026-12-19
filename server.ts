@@ -536,7 +536,8 @@ export async function createApp(options: CreateAppOptions = {}) {
           parseValidatedBase64Image(body.backImage as { dataBase64?: unknown; mimeType?: unknown }, 'hátoldali kép');
         }
       } catch (err) {
-        res.status(400).json({          error: sanitizeGeminiErrorMessage(err, config.apiKey),
+        res.status(400).json({
+          error: sanitizeGeminiErrorMessage(err, config.apiKey),
           code: 'GEMINI_INVALID_IMAGE'
         });
         return;
