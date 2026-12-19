@@ -160,7 +160,12 @@ async function buildSnapshot() {
       sequenceRequest.onsuccess = () => {
         const sequence = sequenceRequest.result;
         if (sequence) {
-          const value = Number(sequence.maxSeq);
+          const rawValue = sequence.maxSeq;
+          if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean' || (typeof rawValue === 'string' && rawValue.trim() === '')) {
+            fail(new Error('A tartós sorszám-vízjel érvénytelen.'));
+            return;
+          }
+          const value = Number(rawValue);
           if (!Number.isSafeInteger(value) || value < 0) {
             fail(new Error('A tartós sorszám-vízjel érvénytelen.'));
             return;
