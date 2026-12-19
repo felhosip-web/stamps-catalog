@@ -406,6 +406,14 @@ export function registerCatalogSyncRoutes(
       if (!stored || stored.body.length !== body.length || sha256(stored.body) !== actualHash) {
         throw new Error('CATALOG_SYNC_IMAGE_READBACK_MISMATCH');
       }
+      // Do not report success for an upload whose parent was superseded while
+      // the object was being written and read back.
+      const latest = await storage.get('catalog/manifest.json', deadline);
+      const latestVersion = parseActiveCatalogVersion(latest?.body || null);
+      if (latestVersion !== parentVersion || (latest?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott a képfeltöltés ellenőrzése közben.' });
+        return;
+      }
       res.json({
         ok: true,
         syncId,
@@ -472,7 +480,7 @@ export function registerCatalogSyncRoutes(
       const version = parentVersion + 1;
       const prefix = `catalog/versions/${version}/${syncId}/images/`;
       const ids = new Set<string>();
-      const keys = new Set<string>();
+      const objectMetadata = new Map<string, { sha256: string; mimeType: string; size: number }>();
       let totalBytes = 0;
       for (const entry of index.images) {
         if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id || entry.id.length > 200 ||
@@ -485,12 +493,14 @@ export function registerCatalogSyncRoutes(
           return;
         }
         const expectedKey = buildCatalogImageObjectKey(version, syncId, entry.sha256, entry.mimeType);
-        if (entry.objectKey !== expectedKey || !expectedKey.startsWith(prefix) || ids.has(entry.id) || keys.has(expectedKey)) {
-          res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index duplikált vagy nem engedélyezett objektumkulcsot tartalmaz.' });
+        const existingObject = objectMetadata.get(expectedKey);
+        if (entry.objectKey !== expectedKey || !expectedKey.startsWith(prefix) || ids.has(entry.id) ||
+          (existingObject && (existingObject.sha256 !== entry.sha256 || existingObject.mimeType !== entry.mimeType || existingObject.size !== entry.size))) {
+          res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index duplikált azonosítót, nem engedélyezett objektumkulcsot vagy egymással ellentmondó közös objektumhivatkozást tartalmaz.' });
           return;
         }
         ids.add(entry.id);
-        keys.add(expectedKey);
+        if (!existingObject) objectMetadata.set(expectedKey, { sha256: entry.sha256, mimeType: entry.mimeType, size: entry.size });
         totalBytes += entry.size;
         if (totalBytes > MAX_CATALOG_IMAGE_TOTAL_BYTES) {
           res.status(413).json({ code: 'CATALOG_SYNC_IMAGE_TOTAL_TOO_LARGE', message: 'A képek összmérete meghaladja az 1 GiB korlátot.' });
@@ -499,11 +509,23 @@ export function registerCatalogSyncRoutes(
       }
 
       // Verify every referenced object against R2 before accepting the index.
+      const verifiedObjects = new Set<string>();
       for (const entry of index.images) {
+        if (verifiedObjects.has(entry.objectKey)) continue;
         const stored = await storage.get(entry.objectKey, deadline);
         if (!stored || stored.body.length !== entry.size || sha256(stored.body) !== entry.sha256) {
           throw new Error('CATALOG_SYNC_IMAGE_READBACK_MISMATCH');
         }
+        verifiedObjects.add(entry.objectKey);
+      }
+
+      // Verification can take minutes for a large index. Re-read the parent
+      // immediately before publishing the index to avoid accepting a stale parent.
+      const latest = await storage.get('catalog/manifest.json', deadline);
+      const latestVersion = parseActiveCatalogVersion(latest?.body || null);
+      if (latestVersion !== parentVersion || (latest?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott az image-index ellenőrzése közben.' });
+        return;
       }
 
       const canonicalIndex = {
