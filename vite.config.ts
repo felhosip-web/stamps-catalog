@@ -46,6 +46,7 @@ function resolveBuildAppVersion(): string {
     'index.html',
     'manifest.json',
     'app.js',
+    'catalog-sync-client.js',
     'catalog-db-constants.js',
     'catalog-sqlite-schema.js',
     'catalog-sqlite-export.js',
