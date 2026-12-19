@@ -240,6 +240,10 @@ export function registerCatalogSyncRoutes(
       // the database referenced by a winning manifest.
       const finalKey = `catalog/versions/${version}/${syncId}/catalog.sqlite`;
       await storage.put(finalKey, database, 'application/vnd.sqlite3');
+      const uploaded = await storage.get(finalKey);
+      if (!uploaded || sha256(uploaded.body) !== manifest.database.sha256) {
+        throw new Error('CATALOG_SYNC_CHECKSUM_MISMATCH');
+      }
       manifest.database.key = finalKey;
       const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2));
       await storage.put('catalog/manifest.json', manifestBody, 'application/json', active ? { ifMatch: active.etag } : { ifNoneMatch: true });
