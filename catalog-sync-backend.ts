@@ -228,7 +228,9 @@ export function registerCatalogSyncRoutes(
       return;
     }
     syncInFlight = true;
+    const uploadDeadline = setTimeout(() => req.destroy(), 60_000);
     express.raw({ type: 'application/vnd.sqlite3', limit: MAX_SQLITE_BYTES })(req, res, (err) => {
+      clearTimeout(uploadDeadline);
       if (err) {
         syncInFlight = false;
         const status = (err as { status?: number }).status === 413 ? 413 : 400;
@@ -252,7 +254,7 @@ export function registerCatalogSyncRoutes(
         return;
       }
       const recordCountHeader = String(req.get('x-catalog-record-count') || '');
-      if (!/^(0|[1-9]\\d{0,6})$/.test(recordCountHeader)) {
+      if (!/^(0|[1-9]\d{0,6})$/.test(recordCountHeader)) {
         res.status(400).json({ code: 'CATALOG_SYNC_INVALID_RECORD_COUNT', message: 'Hiányzó vagy érvénytelen rekorddarabszám.' });
         return;
       }
@@ -283,7 +285,7 @@ export function registerCatalogSyncRoutes(
       manifest.database.key = finalKey;
       const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2));
       manifestActivationAttempted = true;
-      await storage.put('catalog/manifest.json', manifestBody, active ? { ifMatch: active.etag } as any : 'application/json' as any);
+      await storage.put('catalog/manifest.json', manifestBody, 'application/json', active ? { ifMatch: active.etag } : { ifNoneMatch: true }, syncDeadline);
       res.json({ ok: true, version, syncId, recordCount: manifest.recordCount, checksum: manifest.database.sha256, message: `A távoli katalógus sikeresen frissült (v${version}).` });
     } catch (err) {
       const isConflict = err instanceof Error && err.message === 'CATALOG_SYNC_VERSION_CONFLICT';
