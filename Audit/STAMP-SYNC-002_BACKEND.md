@@ -15,7 +15,7 @@ Storage: Cloudflare R2 through Railway only
 - Authenticated `GET /api/catalog-sync/status` and `POST /api/catalog-sync/run`.
 - SQLite payload size cap (128 MiB) and SQLite file-header validation.
 - SHA-256 checksum, versioned database object key, JSON manifest and parent-version metadata.
-- Database objects are uploaded before the active manifest. A failed manifest update leaves the previous active manifest untouched.
+- Immutable per-sync database objects are uploaded and read back for SHA-256 verification before the active manifest is changed. A failed manifest update leaves the previous active manifest untouched and cannot overwrite the object referenced by another writer.
 - Manifest activation uses conditional object writes (If-Match / If-None-Match) to reject stale concurrent writers.
 - A per-process in-flight guard prevents overlapping syncs within one server process.
 - Explicit error response when the frontend has not yet supplied an SQLite export. No empty request is reported as a successful sync.
