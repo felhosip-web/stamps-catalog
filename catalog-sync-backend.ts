@@ -119,7 +119,7 @@ export function buildCatalogManifest(input: {
     createdAt: input.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     dataFormat: 'sqlite',
-    database: { key: `catalog/versions/${input.version}/catalog.sqlite`, sha256: sha256(input.database), bytes: input.database.length },
+    database: { key: `catalog/versions/${input.version}/${input.syncId || 'unassigned'}/catalog.sqlite`, sha256: sha256(input.database), bytes: input.database.length },
     recordCount: input.recordCount,
     imageCount: 0,
     state: 'active'
@@ -236,9 +236,9 @@ export function registerCatalogSyncRoutes(
       }
       const version = (parentVersion || 0) + 1;
       const manifest = buildCatalogManifest({ version, parentVersion, database, recordCount: Number(recordCountHeader), syncId });
-      const stagingKey = `catalog/staging/${syncId}/catalog.sqlite`;
-      await storage.put(stagingKey, database, 'application/vnd.sqlite3');
-      const finalKey = `catalog/versions/${version}/catalog.sqlite`;
+      // Immutable per-sync object key prevents competing writers from overwriting
+      // the database referenced by a winning manifest.
+      const finalKey = `catalog/versions/${version}/${syncId}/catalog.sqlite`;
       await storage.put(finalKey, database, 'application/vnd.sqlite3');
       manifest.database.key = finalKey;
       const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2));
