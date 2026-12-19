@@ -22,7 +22,13 @@ export function getCatalogSyncConfig(env: Record<string, string | undefined>): C
   const bucket = String(env.R2_BUCKET_NAME || '').trim();
   const accessToken = String(env.CATALOG_SYNC_ACCESS_TOKEN || '');
   const endpoint = String(env.R2_ENDPOINT || (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '')).replace(/\/$/, '');
-  const configured = Boolean(accountId && accessKeyId && secretAccessKey && bucket && endpoint && TOKEN_PATTERN.test(accessToken));
+  let endpointValid = false;
+  try {
+    const parsedEndpoint = new URL(endpoint);
+    endpointValid = parsedEndpoint.protocol === 'https:' && !parsedEndpoint.username && !parsedEndpoint.password && !parsedEndpoint.search && !parsedEndpoint.hash && parsedEndpoint.pathname === '/';
+  } catch { endpointValid = false; }
+  const bucketValid = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket);
+  const configured = Boolean(accountId && accessKeyId && secretAccessKey && bucketValid && endpointValid && TOKEN_PATTERN.test(accessToken));
   return { configured, accessToken, accountId, accessKeyId, secretAccessKey, bucket, endpoint };
 }
 
@@ -155,6 +161,7 @@ export function registerCatalogSyncRoutes(
   const config = getCatalogSyncConfig(env);
   const storage = new R2StorageProvider(config, fetchImpl);
   let syncInFlight = false;
+  const syncIpWindows = new Map<string, number[]>();
 
   app.get('/api/catalog-sync/status', async (req: Request, res: Response) => {
     if (!sendSyncAuth(req, res, config)) return;
@@ -189,6 +196,21 @@ export function registerCatalogSyncRoutes(
 
   app.post('/api/catalog-sync/run', (req: Request, res: Response, next) => {
     if (!sendSyncAuth(req, res, config)) return;
+    const now = Date.now();
+    const ip = req.socket.remoteAddress || 'unknown';
+    const recent = (syncIpWindows.get(ip) || []).filter((timestamp) => now - timestamp < 60_000);
+    if (recent.length >= 5) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ code: 'CATALOG_SYNC_RATE_LIMIT', message: 'Túl sok szinkronizálási kérés érkezett erről a hálózatról. Próbáld újra később.' });
+      return;
+    }
+    recent.push(now);
+    syncIpWindows.set(ip, recent);
+    for (const [peer, timestamps] of syncIpWindows) {
+      const active = timestamps.filter((timestamp) => now - timestamp < 60_000);
+      if (active.length) syncIpWindows.set(peer, active);
+      else syncIpWindows.delete(peer);
+    }
     express.raw({ type: 'application/vnd.sqlite3', limit: MAX_SQLITE_BYTES })(req, res, (err) => {
       if (err) {
         const status = (err as { status?: number }).status === 413 ? 413 : 400;
