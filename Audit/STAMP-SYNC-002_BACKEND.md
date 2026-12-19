@@ -17,9 +17,10 @@ Storage: Cloudflare R2 through Railway only
 - Authenticated `GET /api/catalog-sync/status` and `POST /api/catalog-sync/run`.
 - SQLite payload size cap (128 MiB) and SQLite file-header validation.
 - SHA-256 checksum, versioned database object key, JSON manifest and parent-version metadata.
-- Immutable per-sync database objects are uploaded and read back for SHA-256 verification before the active manifest is changed. A failed manifest update leaves the previous active manifest untouched and cannot overwrite the object referenced by another writer.
+- Immutable per-sync database objects are uploaded and read back for SHA-256 verification before the active manifest is changed. Failed writes before activation cannot overwrite the object referenced by another writer. After an activation request, a lost response is reported as an unknown outcome and must be reconciled by `syncId`.
 - Manifest activation uses conditional object writes (If-Match / If-None-Match) to reject stale concurrent writers.
-- A per-process in-flight guard prevents overlapping syncs within one server process.
+- A per-process in-flight guard is reserved before request-body parsing, bounding buffered uploads to one 128 MiB body per process; disconnected uploads release the slot.
+- R2 calls have a 15-second per-request timeout and the sync operation has a 45-second overall deadline; incomplete client uploads are closed after 60 seconds.
 - Explicit error response when the frontend has not yet supplied an SQLite export. No empty request is reported as a successful sync.
 
 ## Important integration boundary
@@ -54,5 +55,5 @@ Never place real values in GitHub, frontend code, browser storage, logs, or audi
 - SQLite is canonical; JSON is only the manifest/export representation.
 - No automatic last-write-wins policy is used. A stale manifest ETag causes a conflict.
 - A version object uploaded before a failed manifest activation may remain orphaned in R2; it is not active and can be garbage-collected in a later maintenance pass.
-- A successful HTTP response is only possible after manifest activation.
+- A successful HTTP response is only possible after manifest activation. If the manifest write may have committed but its response was lost, the API returns `CATALOG_SYNC_OUTCOME_UNKNOWN` with a `syncId`; authenticated status exposes `activeSyncId` for reconciliation.
 - The backend currently validates the SQLite header and size, not the internal schema or full database integrity. Do not treat this foundation as a complete backup/restore system.
