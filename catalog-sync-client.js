@@ -28,10 +28,11 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' }
       });
-    } catch {
-      return options.signal?.aborted
-        ? { ok: false, code: 'CATALOG_SYNC_ABORTED' }
-        : { ok: false, code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE' };
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === 'AbortError') {
+        return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
+      }
+      return { ok: false, code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE' };
     }
 
     if (response.status === 401 || response.status === 403) {
@@ -80,8 +81,10 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     let payload = null;
     try {
       payload = await response.json();
-    } catch {
-      if (options.signal?.aborted) return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === 'AbortError') {
+        return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
+      }
       if (response.ok) return { ok: false, code: 'CATALOG_SYNC_INVALID_RESPONSE' };
     }
     if (!response.ok) {
