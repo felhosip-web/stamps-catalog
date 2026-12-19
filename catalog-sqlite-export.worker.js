@@ -108,7 +108,7 @@ async function buildSnapshot() {
           }
           stampIds.add(id);
           stampUuids.add(uuid);
-          const sequenceMatch = /^B(\\d+)$/i.exec(id.trim());
+          const sequenceMatch = /^B(\d+)$/i.exec(id.trim());
           if (sequenceMatch) {
             const parsedSequence = Number(sequenceMatch[1]);
             if (Number.isSafeInteger(parsedSequence)) observedMaxSeq = Math.max(observedMaxSeq, parsedSequence);
