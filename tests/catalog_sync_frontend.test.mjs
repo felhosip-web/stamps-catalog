@@ -4,6 +4,15 @@ import { createCatalogSyncClient, isValidCatalogSyncToken } from '../catalog-syn
 
 const VALID_TOKEN = 'a'.repeat(48);
 
+function jsonResponse(payload, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name.toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null },
+    json: async () => payload
+  };
+}
+
 test('SYNC-FE-01: accepts only URL-safe tokens between 32 and 256 characters', () => {
   assert.equal(isValidCatalogSyncToken(VALID_TOKEN), true);
   assert.equal(isValidCatalogSyncToken('a'.repeat(32)), true);
@@ -18,7 +27,7 @@ test('SYNC-FE-02: keeps the access token in memory and sends it only as a Bearer
   const client = createCatalogSyncClient({
     fetchImpl: async (url, options) => {
       request = { url, options };
-      return { ok: true, status: 200, json: async () => ({ ok: true, message: 'Elérhető' }) };
+      return jsonResponse({ ok: true, message: 'Elérhető' });
     }
   });
   client.setAccessToken(VALID_TOKEN);
@@ -60,4 +69,45 @@ test('SYNC-FE-05: reports network failures without throwing or changing local da
   client.setAccessToken(VALID_TOKEN);
   assert.equal((await client.sync()).code, 'CATALOG_SYNC_NETWORK_UNAVAILABLE');
   assert.equal(client.hasAccessToken(), true);
+});
+
+test('SYNC-FE-06: rejects malformed JSON from a successful HTTP response', async () => {
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('invalid JSON'); } })
+  });
+  client.setAccessToken(VALID_TOKEN);
+  assert.deepEqual(await client.sync(), { ok: false, code: 'CATALOG_SYNC_INVALID_RESPONSE' });
+});
+
+test('SYNC-FE-07: probes static hosting without sending an Authorization header', async () => {
+  let request;
+  const client = createCatalogSyncClient({
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return { ok: false, status: 404, headers: { get: () => 'text/html' } };
+    }
+  });
+  client.setAccessToken(VALID_TOKEN);
+  assert.deepEqual(await client.probeAvailability(), { ok: false, code: 'CATALOG_SYNC_NOT_AVAILABLE' });
+  assert.equal(request.url, '/api/catalog-sync/status');
+  assert.equal(request.options.headers.Authorization, undefined);
+});
+
+test('SYNC-FE-08: recognizes an API endpoint that requires authentication', async () => {
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => ({ ok: false, status: 401 })
+  });
+  assert.deepEqual(await client.probeAvailability(), { ok: true, authRequired: true });
+});
+
+test('SYNC-FE-09: rejects a non-JSON static-host fallback response', async () => {
+  const client = createCatalogSyncClient({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/html' },
+      json: async () => ({})
+    })
+  });
+  assert.deepEqual(await client.probeAvailability(), { ok: false, code: 'CATALOG_SYNC_NOT_AVAILABLE' });
 });
