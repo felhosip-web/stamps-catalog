@@ -26,7 +26,7 @@ test('SYNC-BE-02: validates tokens without timing-sensitive string comparison', 
 
 test('SYNC-BE-03: accepts SQLite header and rejects arbitrary, truncated and oversized payloads', () => {
   const valid = Buffer.alloc(100);
-  Buffer.from('SQLite format 3\\0', 'ascii').copy(valid);
+  Buffer.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]).copy(valid);
   assert.equal(isSqliteDatabase(valid), true);
   assert.equal(isSqliteDatabase(Buffer.alloc(100)), false);
   assert.equal(isSqliteDatabase(Buffer.concat([Buffer.from('SQLite format 3\\0'), Buffer.alloc(10)])), false);
@@ -34,7 +34,7 @@ test('SYNC-BE-03: accepts SQLite header and rejects arbitrary, truncated and ove
 
 test('SYNC-BE-04: manifest identifies SQLite as canonical and includes content checksum', () => {
   const db = Buffer.alloc(100);
-  Buffer.from('SQLite format 3\\0', 'ascii').copy(db);
+  Buffer.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]).copy(db);
   const manifest = buildCatalogManifest({ version: 4, parentVersion: 3, database: db, recordCount: 27, syncId: 'sync-test' });
   assert.equal(manifest.dataFormat, 'sqlite');
   assert.equal(manifest.catalogVersion, 4);
