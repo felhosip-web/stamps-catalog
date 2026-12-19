@@ -111,3 +111,18 @@ test('SYNC-FE-09: rejects a non-JSON static-host fallback response', async () =>
   });
   assert.deepEqual(await client.probeAvailability(), { ok: false, code: 'CATALOG_SYNC_NOT_AVAILABLE' });
 });
+
+test('SYNC-FE-10: a replacement token supersedes the previously cached token', async () => {
+  let authorization;
+  const client = createCatalogSyncClient({
+    fetchImpl: async (url, options) => {
+      authorization = options.headers.Authorization;
+      return jsonResponse({ ok: true });
+    }
+  });
+  client.setAccessToken(VALID_TOKEN);
+  const replacement = 'b'.repeat(48);
+  client.setAccessToken(replacement);
+  assert.equal((await client.sync()).ok, true);
+  assert.equal(authorization, `Bearer ${replacement}`);
+});
