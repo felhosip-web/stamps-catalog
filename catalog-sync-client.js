@@ -81,6 +81,7 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     try {
       payload = await response.json();
     } catch {
+      if (options.signal?.aborted) return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
       if (response.ok) return { ok: false, code: 'CATALOG_SYNC_INVALID_RESPONSE' };
     }
     if (!response.ok) {
