@@ -29,7 +29,9 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
         headers: { Accept: 'application/json' }
       });
     } catch {
-      return { ok: false, code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE' };
+      return options.signal?.aborted
+        ? { ok: false, code: 'CATALOG_SYNC_ABORTED' }
+        : { ok: false, code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE' };
     }
 
     if (response.status === 401 || response.status === 403) {
