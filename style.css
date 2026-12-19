@@ -3697,3 +3697,21 @@ body {
     animation-duration: 0.01ms !important;
   }
 }
+
+
+/* Remote catalog sync — frontend foundation */
+.catalog-sync-card .card-heading-row { margin-bottom: 10px; }
+.catalog-sync-status {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.catalog-sync-status.is-ok { border-color: var(--success, #2f855a); }
+.catalog-sync-status.is-warn { border-color: var(--warning, #b7791f); }
+.catalog-sync-status.is-error { border-color: var(--danger, #c53030); }
+.catalog-sync-credentials { display: grid; gap: 8px; margin-top: 12px; }
+.catalog-sync-credentials[hidden] { display: none; }
+.catalog-sync-credentials .form-field { margin: 0; }
+.catalog-sync-card .btn:disabled { opacity: 0.65; cursor: wait; }
