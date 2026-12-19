@@ -69,9 +69,8 @@ export class R2StorageProvider {
     const kDate = hmac(`AWS4${this.config.secretAccessKey}`, dateStamp);
     const kRegion = hmac(kDate, 'auto');
     const kService = hmac(kRegion, 's3');
-    const signingKey = hmac(hmac(kService, 'aws4_request'), '');
-    const signature = createHmac('sha256', hmac(hmac(hmac(`AWS4${this.config.secretAccessKey}`, dateStamp), 'auto'), 's3'))
-      .update(stringToSign).digest('hex');
+    const signingKey = hmac(kService, 'aws4_request');
+    const signature = createHmac('sha256', signingKey).update(stringToSign).digest('hex');
     const authorization = `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${scope}, SignedHeaders=${signedNames.join(';')}, Signature=${signature}`;
     const outgoing: Record<string, string> = { ...headers, Authorization: authorization };
     delete outgoing.host;
