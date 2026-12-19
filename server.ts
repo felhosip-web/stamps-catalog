@@ -22,6 +22,7 @@ import {
   sanitizeGeminiErrorMessage,
   parseValidatedBase64Image
 } from './gemini-stamp.js';
+import { registerCatalogSyncRoutes } from './catalog-sync-backend.ts';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -592,6 +593,8 @@ export async function createApp(options: CreateAppOptions = {}) {
       }
     }
   );
+
+  registerCatalogSyncRoutes(app, envSource, fetchImpl);
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API végpont nem található.' });
