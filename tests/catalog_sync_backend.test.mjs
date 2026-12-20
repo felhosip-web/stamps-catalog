@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildCatalogManifest, getCatalogSyncConfig, isSqliteDatabase, R2StorageProvider, verifyCatalogSyncToken } from '../catalog-sync-backend.ts';
+import { buildCatalogManifest, getCatalogSyncConfig, isSqliteDatabase, R2StorageProvider, validateCatalogSnapshotDatabase, verifyCatalogSyncToken } from '../catalog-sync-backend.ts';
+import initSqlJs from 'sql.js';
 
 const token = 'a'.repeat(48);
 
@@ -236,4 +237,33 @@ test('SYNC-BE-11: refuses SQLite activation until the matching versioned image i
   });
   assert.equal(response.status, 409);
   assert.equal((await response.json()).code, 'CATALOG_SYNC_IMAGE_INDEX_REQUIRED');
+});
+
+
+test('SYNC-BE-12: validates SQLite record count and exact image stamp ID/UUID relations', async () => {
+  const SQL = await initSqlJs();
+  const db = new SQL.Database();
+  db.run(`
+    CREATE TABLE catalog_stamps (id TEXT PRIMARY KEY NOT NULL, uuid TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL);
+    CREATE TABLE catalog_metadata (key TEXT PRIMARY KEY NOT NULL, value_json TEXT NOT NULL);
+    INSERT INTO catalog_stamps (id, uuid, payload_json) VALUES ('B0001', '123e4567-e89b-42d3-a456-426614174000', '{}');
+    INSERT INTO catalog_metadata (key, value_json) VALUES ('imageIndex', '{"formatVersion":1,"count":1}');
+  `);
+  const database = Buffer.from(db.export());
+  db.close();
+
+  const matchingIndex = {
+    images: [{ stampId: 'B0001', stampUuid: '123e4567-e89b-42d3-a456-426614174000' }]
+  };
+  await assert.doesNotReject(() => validateCatalogSnapshotDatabase(database, 1, matchingIndex));
+  await assert.rejects(
+    () => validateCatalogSnapshotDatabase(database, 1, {
+      images: [{ stampId: 'B0001', stampUuid: '223e4567-e89b-42d3-a456-426614174000' }]
+    }),
+    /CATALOG_SYNC_IMAGE_STAMP_RELATION_MISMATCH/
+  );
+  await assert.rejects(
+    () => validateCatalogSnapshotDatabase(database, 2, matchingIndex),
+    /CATALOG_SYNC_SQLITE_RECORD_COUNT_MISMATCH/
+  );
 });
