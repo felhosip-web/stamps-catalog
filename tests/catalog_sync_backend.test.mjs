@@ -206,3 +206,34 @@ test('SYNC-BE-10: image body buffering shares the single admission slot with SQL
   controller.abort();
   await first;
 });
+
+
+test('SYNC-BE-11: refuses SQLite activation until the matching versioned image index exists', async (t) => {
+  const app = express();
+  registerCatalogSyncRoutes(app, {
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'key', R2_SECRET_ACCESS_KEY: 'secret',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  }, async () => new Response(null, { status: 404 }));
+  const server = app.listen(0);
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const database = Buffer.alloc(100);
+  Buffer.from('SQLite format 3\\0', 'binary').copy(database);
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/vnd.sqlite3',
+      'x-catalog-sync-id': '123e4567-e89b-42d3-a456-426614174000',
+      'x-catalog-record-count': '0'
+    },
+    body: database
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, 'CATALOG_SYNC_IMAGE_INDEX_REQUIRED');
+});
