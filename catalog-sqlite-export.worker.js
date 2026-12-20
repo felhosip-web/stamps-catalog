@@ -8,6 +8,7 @@ import {
   CATALOG_STAMPS_STORE
 } from './catalog-db-constants.js';
 import { createCatalogSqliteWriter, CATALOG_SQLITE_SCHEMA_VERSION } from './catalog-sqlite-schema.js';
+import { hasMatchingStampIdentity } from './catalog-image-relations.js';
 
 const PROGRESS_INTERVAL = 250;
 
@@ -218,7 +219,7 @@ async function buildSnapshot() {
       const stampUuid = String(image.stampUuid || '');
       const stampId = String(image.stampId || '');
       const side = image.side === 'back' || String(image.id).endsWith('_back') ? 'back' : 'front';
-      if (!stampUuid || !stampUuids.has(stampUuid) || stampUuidById.get(stampId) !== stampUuid) {
+      if (!stampUuids.has(stampUuid) || !hasMatchingStampIdentity(stampId, stampUuid, stampUuidById)) {
         throw new Error(`A(z) ${String(image.id || 'ismeretlen kép')} kép nem kapcsolható létező bélyeghez.`);
       }
       const sha256 = await sha256Blob(image.blob);
