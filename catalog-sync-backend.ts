@@ -206,6 +206,7 @@ export function registerCatalogSyncRoutes(
   const storage = new R2StorageProvider(config, fetchImpl);
   let syncInFlight = false;
   const syncIpWindows = new Map<string, number[]>();
+  const uploadSlotReleases = new WeakMap<Request, () => void>();
   const reserveUploadSlot = (req: Request, res: Response): (() => void) | null => {
     if (syncInFlight) {
       res.status(409).json({ code: 'CATALOG_SYNC_BUSY', message: 'Már folyamatban van egy katalógusszinkronizálás vagy képfeltöltés.' });
@@ -362,6 +363,7 @@ export function registerCatalogSyncRoutes(
     if (!sendSyncAuth(req, res, config)) return;
     const releaseUploadSlot = reserveUploadSlot(req, res);
     if (!releaseUploadSlot) return;
+    uploadSlotReleases.set(req, releaseUploadSlot);
     express.raw({
       type: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
       limit: MAX_CATALOG_IMAGE_BYTES
@@ -378,6 +380,7 @@ export function registerCatalogSyncRoutes(
       next();
     });
   }, async (req: Request, res: Response) => {
+    const releaseUploadSlot = uploadSlotReleases.get(req) || (() => {});
     const deadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
     try {
       const syncId = String(req.params.syncId || '');
@@ -462,6 +465,7 @@ export function registerCatalogSyncRoutes(
     if (!sendSyncAuth(req, res, config)) return;
     const releaseUploadSlot = reserveUploadSlot(req, res);
     if (!releaseUploadSlot) return;
+    uploadSlotReleases.set(req, releaseUploadSlot);
     express.raw({ type: 'application/json', limit: MAX_CATALOG_IMAGE_INDEX_BYTES })(req, res, (err) => {
       if (err) {
         releaseUploadSlot();
@@ -475,6 +479,7 @@ export function registerCatalogSyncRoutes(
       next();
     });
   }, async (req: Request, res: Response) => {
+    const releaseUploadSlot = uploadSlotReleases.get(req) || (() => {});
     const deadline = AbortSignal.timeout(IMAGE_INDEX_VERIFY_TIMEOUT_MS);
     try {
       const syncId = String(req.params.syncId || '');
