@@ -210,7 +210,7 @@ test('SYNC-FE-14: exports SQLite, stages the image index, then activates with th
     }
   });
   client.setAccessToken(VALID_TOKEN);
-  const result = await client.sync();
+  const result = await client.syncSnapshot();
   assert.equal(result.ok, true);
   assert.equal(calls.length, 3);
   assert.equal(calls[1].url, `/api/catalog-sync/image-index/${syncId}`);
