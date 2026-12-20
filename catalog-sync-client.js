@@ -186,7 +186,7 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     };
   }
 
-  async function sync({ onProgress = null, signal = null } = {}) {
+  async function syncSnapshot({ onProgress = null, signal = null } = {}) {
     let snapshot;
     try {
       snapshot = await exportCatalogSqliteSnapshot({
