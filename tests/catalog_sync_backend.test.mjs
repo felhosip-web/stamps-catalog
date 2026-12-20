@@ -224,7 +224,7 @@ test('SYNC-BE-11: refuses SQLite activation until the matching versioned image i
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const database = Buffer.alloc(100);
-  Buffer.from('SQLite format 3\\0', 'binary').copy(database);
+  Buffer.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]).copy(database);
   const response = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
     method: 'POST',
     headers: {
