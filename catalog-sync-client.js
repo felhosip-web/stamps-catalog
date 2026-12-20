@@ -244,7 +244,8 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     hasAccessToken: () => Boolean(accessToken),
     probeAvailability,
     checkStatus: () => request(STATUS_ENDPOINT, { method: 'GET' }),
-    sync,
+    sync: () => request(SYNC_ENDPOINT, { method: 'POST' }),
+    syncSnapshot,
     uploadImageAssets
   };
 }
@@ -329,7 +330,12 @@ export function mountCatalogSyncUI({ documentRef = globalThis.document, fetchImp
 
       button.textContent = 'Szinkronizálás…';
       setStatus('', 'Kapcsolódás a távoli katalógushoz…');
-      const result = await client.sync();
+      const result = await client.syncSnapshot({
+        onProgress: (progress) => {
+          const stage = progress.stage === 'images-upload' ? 'Képek feltöltése' : 'SQLite export';
+          setStatus('', `${stage}: ${progress.completed || 0}${progress.total ? ` / ${progress.total}` : ''}`);
+        }
+      });
       renderResult(result);
       if (result.ok) {
         credentials.hidden = true;
