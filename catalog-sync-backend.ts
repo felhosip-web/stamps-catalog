@@ -206,6 +206,22 @@ export function registerCatalogSyncRoutes(
   const storage = new R2StorageProvider(config, fetchImpl);
   let syncInFlight = false;
   const syncIpWindows = new Map<string, number[]>();
+  const reserveUploadSlot = (req: Request, res: Response): (() => void) | null => {
+    if (syncInFlight) {
+      res.status(409).json({ code: 'CATALOG_SYNC_BUSY', message: 'Már folyamatban van egy katalógusszinkronizálás vagy képfeltöltés.' });
+      return null;
+    }
+    syncInFlight = true;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      syncInFlight = false;
+    };
+    req.once('close', () => { if (!req.complete) release(); });
+    res.once('close', () => { if (!res.writableEnded) release(); });
+    return release;
+  };
 
   app.get('/api/catalog-sync/status', async (req: Request, res: Response) => {
     if (!sendSyncAuth(req, res, config)) return;
@@ -344,11 +360,14 @@ export function registerCatalogSyncRoutes(
     }
   });  app.post('/api/catalog-sync/images/:syncId/:sha256', (req: Request, res: Response, next) => {
     if (!sendSyncAuth(req, res, config)) return;
+    const releaseUploadSlot = reserveUploadSlot(req, res);
+    if (!releaseUploadSlot) return;
     express.raw({
       type: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
       limit: MAX_CATALOG_IMAGE_BYTES
     })(req, res, (err) => {
       if (err) {
+        releaseUploadSlot();
         const status = (err as { status?: number }).status === 413 ? 413 : 400;
         res.status(status).json({
           code: status === 413 ? 'CATALOG_SYNC_IMAGE_TOO_LARGE' : 'CATALOG_SYNC_IMAGE_BODY_INVALID',
@@ -434,13 +453,18 @@ export function registerCatalogSyncRoutes(
           invalidManifest ? 'A távoli katalógus manifestje sérült vagy nem támogatott.' :
           'A képfájl feltöltése vagy visszaellenőrzése nem sikerült.'
       });
+    } finally {
+      releaseUploadSlot();
     }
   });
 
   app.post('/api/catalog-sync/image-index/:syncId', (req: Request, res: Response, next) => {
     if (!sendSyncAuth(req, res, config)) return;
+    const releaseUploadSlot = reserveUploadSlot(req, res);
+    if (!releaseUploadSlot) return;
     express.raw({ type: 'application/json', limit: MAX_CATALOG_IMAGE_INDEX_BYTES })(req, res, (err) => {
       if (err) {
+        releaseUploadSlot();
         const status = (err as { status?: number }).status === 413 ? 413 : 400;
         res.status(status).json({
           code: status === 413 ? 'CATALOG_SYNC_IMAGE_INDEX_TOO_LARGE' : 'CATALOG_SYNC_IMAGE_INDEX_BODY_INVALID',
@@ -569,6 +593,8 @@ export function registerCatalogSyncRoutes(
           invalidManifest ? 'A távoli katalógus manifestje sérült vagy nem támogatott.' :
           'Az image-index feltöltése vagy valamelyik hivatkozott kép visszaellenőrzése nem sikerült.'
       });
+    } finally {
+      releaseUploadSlot();
     }
   });
 
