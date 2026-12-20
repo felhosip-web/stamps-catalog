@@ -1,5 +1,6 @@
 import express, { type Express, type Request, type Response } from 'express';
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
+import initSqlJs from 'sql.js';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
@@ -119,6 +120,55 @@ export class R2StorageProvider {
 export function isSqliteDatabase(data: Buffer): boolean {
   return data.length >= 100 && data.length <= MAX_SQLITE_BYTES &&
     data.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER);
+}
+
+async function validateCatalogSnapshotDatabase(
+  database: Buffer,
+  expectedRecordCount: number,
+  imageIndex: { images: Array<{ stampId: string; stampUuid: string }> }
+): Promise<void> {
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(new Uint8Array(database));
+  try {
+    const countResult = db.exec('SELECT COUNT(*) AS count FROM catalog_stamps');
+    const actualRecordCount = Number(countResult[0]?.values?.[0]?.[0]);
+    if (!Number.isSafeInteger(actualRecordCount) || actualRecordCount !== expectedRecordCount) {
+      throw new Error('CATALOG_SYNC_SQLITE_RECORD_COUNT_MISMATCH');
+    }
+
+    const metadataResult = db.exec(
+      "SELECT value_json FROM catalog_metadata WHERE key = 'imageIndex'"
+    );
+    if (!metadataResult.length) throw new Error('CATALOG_SYNC_SQLITE_IMAGE_METADATA_MISSING');
+    let metadata: any;
+    try { metadata = JSON.parse(String(metadataResult[0].values[0][0])); } catch {
+      throw new Error('CATALOG_SYNC_SQLITE_IMAGE_METADATA_INVALID');
+    }
+    if (!metadata || metadata.formatVersion !== 1 || metadata.count !== imageIndex.images.length) {
+      throw new Error('CATALOG_SYNC_SQLITE_IMAGE_COUNT_MISMATCH');
+    }
+
+    const stampRows = db.exec('SELECT id, uuid FROM catalog_stamps');
+    const stampUuidById = new Map<string, string>();
+    const stampIdByUuid = new Map<string, string>();
+    for (const row of stampRows[0]?.values || []) {
+      const id = String(row[0] ?? '');
+      const uuid = String(row[1] ?? '');
+      if (!id || !uuid || stampUuidById.has(id) || stampIdByUuid.has(uuid)) {
+        throw new Error('CATALOG_SYNC_SQLITE_STAMP_IDENTITY_INVALID');
+      }
+      stampUuidById.set(id, uuid);
+      stampIdByUuid.set(uuid, id);
+    }
+    for (const image of imageIndex.images) {
+      if (stampUuidById.get(image.stampId) !== image.stampUuid ||
+          stampIdByUuid.get(image.stampUuid) !== image.stampId) {
+        throw new Error('CATALOG_SYNC_IMAGE_STAMP_RELATION_MISMATCH');
+      }
+    }
+  } finally {
+    db.close();
+  }
 }
 
 export function buildCatalogManifest(input: {
@@ -354,6 +404,16 @@ export function registerCatalogSyncRoutes(
         !Array.isArray(imageIndex.images) || imageIndex.imageCount !== imageIndex.images.length ||
         imageIndex.images.length > MAX_CATALOG_IMAGES) {
         res.status(409).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_MISMATCH', message: 'Az image-index nem ehhez a katalógusverzióhoz vagy szinkronizáláshoz tartozik.' });
+        return;
+      }
+      try {
+        await validateCatalogSnapshotDatabase(database, Number(recordCountHeader), imageIndex);
+      } catch (error) {
+        const validationCode = error instanceof Error ? error.message : 'CATALOG_SYNC_SQLITE_VALIDATION_FAILED';
+        res.status(400).json({
+          code: validationCode.startsWith('CATALOG_SYNC_') ? validationCode : 'CATALOG_SYNC_SQLITE_VALIDATION_FAILED',
+          message: 'A SQLite-adatbázis rekord- vagy képkapcsolati adatai nem egyeznek az ellenőrzött image-indexszel; a korábbi katalógus maradt aktív.'
+        });
         return;
       }
       const latestBeforeWrite = await storage.get('catalog/manifest.json', syncDeadline);
