@@ -60,6 +60,7 @@ async function buildSnapshot() {
   const imageRows = [];
   const stampIds = new Set();
   const stampUuids = new Set();
+  const stampUuidById = new Map();
 
   try {
     sourceDb = await openExistingCatalog();
@@ -116,6 +117,7 @@ async function buildSnapshot() {
           }
           stampIds.add(id);
           stampUuids.add(uuid);
+          stampUuidById.set(id, uuid);
           const sequenceMatch = /^B(\d+)$/i.exec(id.trim());
           if (sequenceMatch) {
             const parsedSequence = Number(sequenceMatch[1]);
@@ -216,7 +218,7 @@ async function buildSnapshot() {
       const stampUuid = String(image.stampUuid || '');
       const stampId = String(image.stampId || '');
       const side = image.side === 'back' || String(image.id).endsWith('_back') ? 'back' : 'front';
-      if (!stampUuid || !stampUuids.has(stampUuid) || !stampIds.has(stampId)) {
+      if (!stampUuid || !stampUuids.has(stampUuid) || stampUuidById.get(stampId) !== stampUuid) {
         throw new Error(`A(z) ${String(image.id || 'ismeretlen kép')} kép nem kapcsolható létező bélyeghez.`);
       }
       const sha256 = await sha256Blob(image.blob);
