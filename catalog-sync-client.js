@@ -65,7 +65,10 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
         credentials: 'same-origin',
         headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}`, ...(options.headers || {}) }
       });
-    } catch {
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === 'AbortError') {
+        return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
+      }
       return { ok: false, code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE' };
     }
 
@@ -78,7 +81,10 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     let payload = null;
     try {
       payload = await response.json();
-    } catch {
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === 'AbortError') {
+        return { ok: false, code: 'CATALOG_SYNC_ABORTED' };
+      }
       if (response.ok) return { ok: false, code: 'CATALOG_SYNC_INVALID_RESPONSE' };
     }
     if (!response.ok) {
@@ -94,13 +100,153 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     return { ok: true, data: payload };
   }
 
+  async function uploadImageAssets(snapshot, { onProgress = null, signal = null } = {}) {
+    if (!snapshot || !Array.isArray(snapshot.imageRecords) || !snapshot.imageIndex) {
+      return { ok: false, code: 'CATALOG_SYNC_IMAGE_SNAPSHOT_INVALID' };
+    }
+    if (!globalThis.crypto?.randomUUID) {
+      return { ok: false, code: 'CATALOG_SYNC_CRYPTO_UNAVAILABLE' };
+    }
+    const status = await request(STATUS_ENDPOINT, { method: 'GET', signal });
+    if (!status.ok) return status;
+    const parentVersion = Number(status.data.activeVersion || 0);
+    const parentEtag = typeof status.data.etag === 'string' ? status.data.etag : '';
+    if (!Number.isSafeInteger(parentVersion) || parentVersion < 0) {
+      return { ok: false, code: 'CATALOG_SYNC_STATUS_INVALID' };
+    }
+
+    const syncId = globalThis.crypto.randomUUID();
+    const images = [];
+    let uploadedBytes = 0;
+    const totalBytes = snapshot.imageRecords.reduce((sum, item) => sum + (Number(item.size) || item.blob?.size || 0), 0);
+    for (let index = 0; index < snapshot.imageRecords.length; index += 1) {
+      if (signal?.aborted) return { ok: false, code: 'CATALOG_SYNC_ABORTED', syncId };
+      const image = snapshot.imageRecords[index];
+      if (!(image?.blob instanceof Blob) || !/^[a-f0-9]{64}$/.test(String(image.sha256 || ''))) {
+        return { ok: false, code: 'CATALOG_SYNC_IMAGE_SNAPSHOT_INVALID', syncId };
+      }
+      const result = await request(`/api/catalog-sync/images/${syncId}/${image.sha256}`, {
+        method: 'POST',
+        body: image.blob,
+        signal,
+        headers: {
+          'Content-Type': image.mimeType || image.blob.type || 'application/octet-stream',
+          'x-catalog-parent-version': String(parentVersion),
+          'x-catalog-parent-etag': parentEtag
+        }
+      });
+      if (!result.ok) return { ...result, syncId, uploadedImages: images.length, uploadedBytes };
+      images.push({
+        id: image.id,
+        stampUuid: image.stampUuid,
+        stampId: image.stampId,
+        side: image.side,
+        mimeType: result.data.mimeType,
+        size: result.data.bytes,
+        sha256: result.data.sha256,
+        objectKey: result.data.objectKey
+      });
+      uploadedBytes += result.data.bytes;
+      try {
+        onProgress?.({
+          stage: 'images-upload',
+          completed: index + 1,
+          total: snapshot.imageRecords.length,
+          uploadedBytes,
+          totalBytes
+        });
+      } catch {}
+    }
+
+    const indexPayload = {
+      format: 'belyegtar-image-index',
+      version: 1,
+      images
+    };
+    const indexResult = await request(`/api/catalog-sync/image-index/${syncId}`, {
+      method: 'POST',
+      body: JSON.stringify(indexPayload),
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-catalog-parent-version': String(parentVersion),
+        'x-catalog-parent-etag': parentEtag
+      }
+    });
+    if (!indexResult.ok) return { ...indexResult, syncId, uploadedImages: images.length, uploadedBytes };
+    return {
+      ok: true,
+      data: {
+        ...indexResult.data,
+        parentVersion,
+        parentEtag,
+        uploadedImages: images.length,
+        uploadedBytes
+      }
+    };
+  }
+
+  async function syncSnapshot({ onProgress = null, signal = null } = {}) {
+    let snapshot;
+    try {
+      snapshot = await exportCatalogSqliteSnapshot({
+        signal,
+        onProgress: (progress) => {
+          try { onProgress?.({ stage: 'database-export', ...progress }); } catch {}
+        }
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: error?.name === 'AbortError' ? 'CATALOG_SYNC_ABORTED' : 'CATALOG_SYNC_EXPORT_FAILED',
+        message: error instanceof Error ? error.message : 'A helyi katalógus exportja nem sikerült.'
+      };
+    }
+
+    const assets = await uploadImageAssets(snapshot, { onProgress, signal });
+    if (!assets.ok) return assets;
+
+    const data = snapshot.database;
+    if (!(data instanceof Blob) || !data.size) {
+      return { ok: false, code: 'CATALOG_SYNC_EXPORT_INVALID', syncId: assets.data.syncId };
+    }
+    const result = await request(SYNC_ENDPOINT, {
+      method: 'POST',
+      body: data,
+      signal,
+      headers: {
+        'Content-Type': 'application/vnd.sqlite3',
+        'x-catalog-sync-id': assets.data.syncId,
+        'x-catalog-record-count': String(snapshot.recordCount),
+        'if-match': assets.data.parentEtag || ''
+      }
+    });
+    if (!result.ok && result.code === 'CATALOG_SYNC_OUTCOME_UNKNOWN') {
+      const status = await request(STATUS_ENDPOINT, { method: 'GET', signal });
+      if (status.ok && status.data.activeSyncId === assets.data.syncId) {
+        return {
+          ok: true,
+          data: {
+            ...status.data,
+            syncId: assets.data.syncId,
+            version: status.data.activeVersion,
+            message: 'A katalógus aktiválása megtörtént; a szerverállapot visszaellenőrizve.'
+          }
+        };
+      }
+    }
+    return result;
+  }
+
   return {
     setAccessToken,
     clearAccessToken,
     hasAccessToken: () => Boolean(accessToken),
     probeAvailability,
     checkStatus: () => request(STATUS_ENDPOINT, { method: 'GET' }),
-    sync: () => request(SYNC_ENDPOINT, { method: 'POST' })
+    sync: () => request(SYNC_ENDPOINT, { method: 'POST' }),
+    syncSnapshot,
+    uploadImageAssets
   };
 }
 
@@ -184,7 +330,12 @@ export function mountCatalogSyncUI({ documentRef = globalThis.document, fetchImp
 
       button.textContent = 'Szinkronizálás…';
       setStatus('', 'Kapcsolódás a távoli katalógushoz…');
-      const result = await client.sync();
+      const result = await client.syncSnapshot({
+        onProgress: (progress) => {
+          const stage = progress.stage === 'images-upload' ? 'Képek feltöltése' : 'SQLite export';
+          setStatus('', `${stage}: ${progress.completed || 0}${progress.total ? ` / ${progress.total}` : ''}`);
+        }
+      });
       renderResult(result);
       if (result.ok) {
         credentials.hidden = true;
@@ -210,6 +361,7 @@ export function mountCatalogSyncUI({ documentRef = globalThis.document, fetchImp
     runSync,
     setStatus,
     hasAccessToken: () => client.hasAccessToken(),
-    exportLocalSnapshot: exportCatalogSqliteSnapshot
+    exportLocalSnapshot: exportCatalogSqliteSnapshot,
+    uploadImageAssets: client.uploadImageAssets
   };
 }

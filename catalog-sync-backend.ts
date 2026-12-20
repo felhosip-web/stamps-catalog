@@ -1,5 +1,6 @@
 import express, { type Express, type Request, type Response } from 'express';
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
+import initSqlJs from 'sql.js';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
@@ -121,6 +122,55 @@ export function isSqliteDatabase(data: Buffer): boolean {
     data.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER);
 }
 
+export async function validateCatalogSnapshotDatabase(
+  database: Buffer,
+  expectedRecordCount: number,
+  imageIndex: { images: Array<{ stampId: string; stampUuid: string }> }
+): Promise<void> {
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(new Uint8Array(database));
+  try {
+    const countResult = db.exec('SELECT COUNT(*) AS count FROM catalog_stamps');
+    const actualRecordCount = Number(countResult[0]?.values?.[0]?.[0]);
+    if (!Number.isSafeInteger(actualRecordCount) || actualRecordCount !== expectedRecordCount) {
+      throw new Error('CATALOG_SYNC_SQLITE_RECORD_COUNT_MISMATCH');
+    }
+
+    const metadataResult = db.exec(
+      "SELECT value_json FROM catalog_metadata WHERE key = 'imageIndex'"
+    );
+    if (!metadataResult.length) throw new Error('CATALOG_SYNC_SQLITE_IMAGE_METADATA_MISSING');
+    let metadata: any;
+    try { metadata = JSON.parse(String(metadataResult[0].values[0][0])); } catch {
+      throw new Error('CATALOG_SYNC_SQLITE_IMAGE_METADATA_INVALID');
+    }
+    if (!metadata || metadata.formatVersion !== 1 || metadata.count !== imageIndex.images.length) {
+      throw new Error('CATALOG_SYNC_SQLITE_IMAGE_COUNT_MISMATCH');
+    }
+
+    const stampRows = db.exec('SELECT id, uuid FROM catalog_stamps');
+    const stampUuidById = new Map<string, string>();
+    const stampIdByUuid = new Map<string, string>();
+    for (const row of stampRows[0]?.values || []) {
+      const id = String(row[0] ?? '');
+      const uuid = String(row[1] ?? '');
+      if (!id || !uuid || stampUuidById.has(id) || stampIdByUuid.has(uuid)) {
+        throw new Error('CATALOG_SYNC_SQLITE_STAMP_IDENTITY_INVALID');
+      }
+      stampUuidById.set(id, uuid);
+      stampIdByUuid.set(uuid, id);
+    }
+    for (const image of imageIndex.images) {
+      if (stampUuidById.get(image.stampId) !== image.stampUuid ||
+          stampIdByUuid.get(image.stampUuid) !== image.stampId) {
+        throw new Error('CATALOG_SYNC_IMAGE_STAMP_RELATION_MISMATCH');
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export function buildCatalogManifest(input: {
   version: number; parentVersion: number | null; database: Buffer; recordCount: number;
   createdAt?: string; syncId?: string;
@@ -161,6 +211,42 @@ function sendSyncAuth(req: Request, res: Response, config: CatalogSyncConfig): b
   return true;
 }
 
+const MAX_CATALOG_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_CATALOG_IMAGES = 5000;
+const MAX_CATALOG_IMAGE_INDEX_BYTES = 20 * 1024 * 1024;
+const MAX_CATALOG_IMAGE_TOTAL_BYTES = 1024 * 1024 * 1024;
+const IMAGE_INDEX_VERIFY_TIMEOUT_MS = 15 * 60 * 1000;
+const CATALOG_SYNC_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+
+export function detectCatalogImageMime(data: Buffer): 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp' | null {
+  if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff && data[data.length - 2] === 0xff && data[data.length - 1] === 0xd9) return 'image/jpeg';
+  if (data.length >= 24 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && data.subarray(12, 16).toString('ascii') === 'IHDR') return 'image/png';
+  if (data.length >= 14 && ['GIF87a', 'GIF89a'].includes(data.subarray(0, 6).toString('ascii'))) return 'image/gif';
+  if (data.length >= 20 && data.subarray(0, 4).toString('ascii') === 'RIFF' && data.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+export function buildCatalogImageObjectKey(version: number, syncId: string, digest: string, mime: string): string {
+  if (!Number.isSafeInteger(version) || version < 1) throw new TypeError('Érvénytelen katalógusverzió.');
+  if (!CATALOG_SYNC_UUID_PATTERN.test(syncId)) throw new TypeError('Érvénytelen syncId.');
+  if (!SHA256_PATTERN.test(digest)) throw new TypeError('Érvénytelen SHA-256.');
+  const extension = ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' } as Record<string, string>)[mime];
+  if (!extension) throw new TypeError('Nem támogatott képtípus.');
+  return `catalog/versions/${version}/${syncId}/images/${digest}.${extension}`;
+}
+
+function parseActiveCatalogVersion(body: Buffer | null): number {
+  if (!body) return 0;
+  let parsed: any;
+  try { parsed = JSON.parse(body.toString('utf8')); } catch { throw new Error('CATALOG_SYNC_MANIFEST_INVALID'); }
+  const version = Number(parsed?.catalogVersion);
+  if (parsed?.state !== 'active' || parsed?.dataFormat !== 'sqlite' || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error('CATALOG_SYNC_MANIFEST_INVALID');
+  }
+  return version;
+}
+
 export function registerCatalogSyncRoutes(
   app: Express,
   env: Record<string, string | undefined>,
@@ -170,6 +256,23 @@ export function registerCatalogSyncRoutes(
   const storage = new R2StorageProvider(config, fetchImpl);
   let syncInFlight = false;
   const syncIpWindows = new Map<string, number[]>();
+  const uploadSlotReleases = new WeakMap<Request, () => void>();
+  const reserveUploadSlot = (req: Request, res: Response): (() => void) | null => {
+    if (syncInFlight) {
+      res.status(409).json({ code: 'CATALOG_SYNC_BUSY', message: 'Már folyamatban van egy katalógusszinkronizálás vagy képfeltöltés.' });
+      return null;
+    }
+    syncInFlight = true;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      syncInFlight = false;
+    };
+    req.once('close', () => { if (!req.complete) release(); });
+    res.once('close', () => { if (!res.writableEnded) release(); });
+    return release;
+  };
 
   app.get('/api/catalog-sync/status', async (req: Request, res: Response) => {
     if (!sendSyncAuth(req, res, config)) return;
@@ -245,8 +348,13 @@ export function registerCatalogSyncRoutes(
   }, async (req: Request, res: Response) => {
     const syncDeadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
     let manifestActivationAttempted = false;
-    const syncId = randomUUID();
+    const suppliedSyncId = String(req.get('x-catalog-sync-id') || '');
+    const syncId = CATALOG_SYNC_UUID_PATTERN.test(suppliedSyncId) ? suppliedSyncId : '';
     try {
+      if (!syncId) {
+        res.status(400).json({ code: 'CATALOG_SYNC_SYNC_ID_REQUIRED', message: 'Hiányzó vagy érvénytelen közös szinkronazonosító.' });
+        return;
+      }
       const database = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (!database.length) {
         res.status(400).json({ code: 'CATALOG_SYNC_EXPORT_REQUIRED', message: 'A kliensoldali IndexedDB → SQLite export még nincs bekötve. A helyi katalógus változatlan maradt.' });
@@ -278,7 +386,50 @@ export function registerCatalogSyncRoutes(
         return;
       }
       const version = (parentVersion || 0) + 1;
+      // The database is not allowed to become active unless the matching image
+      // index was staged and verified under this exact version + syncId.
+      const imageIndexKey = `catalog/versions/${version}/${syncId}/image-index.json`;
+      const stagedIndex = await storage.get(imageIndexKey, syncDeadline);
+      if (!stagedIndex) {
+        res.status(409).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_REQUIRED', message: 'A képek és az image-index feltöltése nem teljes; a korábbi katalógus maradt aktív.' });
+        return;
+      }
+      let imageIndex: any;
+      try { imageIndex = JSON.parse(stagedIndex.body.toString('utf8')); } catch {
+        res.status(503).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'A feltöltött image-index sérült; a korábbi katalógus maradt aktív.' });
+        return;
+      }
+      if (!imageIndex || imageIndex.format !== 'belyegtar-image-index' || imageIndex.version !== 1 ||
+        imageIndex.syncId !== syncId || imageIndex.catalogVersion !== version ||
+        !Array.isArray(imageIndex.images) || imageIndex.imageCount !== imageIndex.images.length ||
+        imageIndex.images.length > MAX_CATALOG_IMAGES) {
+        res.status(409).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_MISMATCH', message: 'Az image-index nem ehhez a katalógusverzióhoz vagy szinkronizáláshoz tartozik.' });
+        return;
+      }
+      try {
+        await validateCatalogSnapshotDatabase(database, Number(recordCountHeader), imageIndex);
+      } catch (error) {
+        const validationCode = error instanceof Error ? error.message : 'CATALOG_SYNC_SQLITE_VALIDATION_FAILED';
+        res.status(400).json({
+          code: validationCode.startsWith('CATALOG_SYNC_') ? validationCode : 'CATALOG_SYNC_SQLITE_VALIDATION_FAILED',
+          message: 'A SQLite-adatbázis rekord- vagy képkapcsolati adatai nem egyeznek az ellenőrzött image-indexszel; a korábbi katalógus maradt aktív.'
+        });
+        return;
+      }
+      const latestBeforeWrite = await storage.get('catalog/manifest.json', syncDeadline);
+      if ((latestBeforeWrite?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus időközben megváltozott; az új verzió nem lett aktiválva.' });
+        return;
+      }
       const manifest = buildCatalogManifest({ version, parentVersion, database, recordCount: Number(recordCountHeader), syncId });
+      manifest.imageCount = imageIndex.images.length;
+      (manifest as any).imageIndex = {
+        key: imageIndexKey,
+        sha256: sha256(stagedIndex.body),
+        bytes: stagedIndex.body.length,
+        imageCount: imageIndex.images.length,
+        totalBytes: Number(imageIndex.totalBytes) || 0
+      };
       const finalKey = `catalog/versions/${version}/${syncId}/catalog.sqlite`;
       await storage.put(finalKey, database, 'application/vnd.sqlite3', undefined, syncDeadline);
       const uploaded = await storage.get(finalKey, syncDeadline);
@@ -306,5 +457,248 @@ export function registerCatalogSyncRoutes(
     } finally {
       syncInFlight = false;
     }
+  });  app.post('/api/catalog-sync/images/:syncId/:sha256', (req: Request, res: Response, next) => {
+    if (!sendSyncAuth(req, res, config)) return;
+    const releaseUploadSlot = reserveUploadSlot(req, res);
+    if (!releaseUploadSlot) return;
+    uploadSlotReleases.set(req, releaseUploadSlot);
+    express.raw({
+      type: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
+      limit: MAX_CATALOG_IMAGE_BYTES
+    })(req, res, (err) => {
+      if (err) {
+        releaseUploadSlot();
+        const status = (err as { status?: number }).status === 413 ? 413 : 400;
+        res.status(status).json({
+          code: status === 413 ? 'CATALOG_SYNC_IMAGE_TOO_LARGE' : 'CATALOG_SYNC_IMAGE_BODY_INVALID',
+          message: status === 413 ? 'A kép túllépi a 10 MiB korlátot.' : 'A képfeltöltés törzse nem olvasható.'
+        });
+        return;
+      }
+      next();
+    });
+  }, async (req: Request, res: Response) => {
+    const releaseUploadSlot = uploadSlotReleases.get(req) || (() => {});
+    const deadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
+    try {
+      const syncId = String(req.params.syncId || '');
+      const claimedHash = String(req.params.sha256 || '').toLowerCase();
+      if (!CATALOG_SYNC_UUID_PATTERN.test(syncId) || !SHA256_PATTERN.test(claimedHash)) {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_ID_INVALID', message: 'Érvénytelen syncId vagy SHA-256.' });
+        return;
+      }
+      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!body.length || body.length > MAX_CATALOG_IMAGE_BYTES) {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_BODY_INVALID', message: 'Üres vagy túl nagy képfájl.' });
+        return;
+      }
+      const detectedMime = detectCatalogImageMime(body);
+      const declaredMime = String(req.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!detectedMime || detectedMime !== declaredMime) {
+        res.status(415).json({ code: 'CATALOG_SYNC_IMAGE_TYPE_INVALID', message: 'A kép MIME típusa nem egyezik a bináris fájl aláírásával.' });
+        return;
+      }
+      const actualHash = sha256(body);
+      if (actualHash !== claimedHash) {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_CHECKSUM_INVALID', message: 'A kliens által jelzett SHA-256 nem egyezik a szerver által számított értékkel.' });
+        return;
+      }
+
+      const active = await storage.get('catalog/manifest.json', deadline);
+      const parentVersion = parseActiveCatalogVersion(active?.body || null);
+      const suppliedParent = String(req.get('x-catalog-parent-version') || '');
+      const suppliedEtag = String(req.get('x-catalog-parent-etag') || '');
+      if (suppliedParent !== String(parentVersion) || suppliedEtag !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott a képfeltöltés előtt.' });
+        return;
+      }
+
+      const version = parentVersion + 1;
+      const key = buildCatalogImageObjectKey(version, syncId, actualHash, detectedMime);
+      try {
+        await storage.put(key, body, detectedMime, { ifNoneMatch: true }, deadline);
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CATALOG_SYNC_VERSION_CONFLICT') throw error;
+        // A retry is accepted only when the immutable object already stored at this key
+        // has exactly the same bytes and checksum.
+      }
+      const stored = await storage.get(key, deadline);
+      if (!stored || stored.body.length !== body.length || sha256(stored.body) !== actualHash) {
+        throw new Error('CATALOG_SYNC_IMAGE_READBACK_MISMATCH');
+      }
+      // Do not report success for an upload whose parent was superseded while
+      // the object was being written and read back.
+      const latest = await storage.get('catalog/manifest.json', deadline);
+      const latestVersion = parseActiveCatalogVersion(latest?.body || null);
+      if (latestVersion !== parentVersion || (latest?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott a képfeltöltés ellenőrzése közben.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        syncId,
+        version,
+        objectKey: key,
+        sha256: actualHash,
+        bytes: body.length,
+        mimeType: detectedMime,
+        etag: stored.etag
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const conflict = message === 'CATALOG_SYNC_VERSION_CONFLICT';
+      const invalidManifest = message === 'CATALOG_SYNC_MANIFEST_INVALID';
+      res.status(conflict ? 409 : invalidManifest ? 503 : 502).json({
+        code: conflict ? 'CATALOG_SYNC_VERSION_CONFLICT' : invalidManifest ? 'CATALOG_SYNC_MANIFEST_INVALID' : 'CATALOG_SYNC_IMAGE_UPLOAD_FAILED',
+        message: conflict ? 'A távoli katalógus verziója megváltozott; indíts új szinkronizálást.' :
+          invalidManifest ? 'A távoli katalógus manifestje sérült vagy nem támogatott.' :
+          'A képfájl feltöltése vagy visszaellenőrzése nem sikerült.'
+      });
+    } finally {
+      releaseUploadSlot();
+    }
   });
+
+  app.post('/api/catalog-sync/image-index/:syncId', (req: Request, res: Response, next) => {
+    if (!sendSyncAuth(req, res, config)) return;
+    const releaseUploadSlot = reserveUploadSlot(req, res);
+    if (!releaseUploadSlot) return;
+    uploadSlotReleases.set(req, releaseUploadSlot);
+    express.raw({ type: 'application/json', limit: MAX_CATALOG_IMAGE_INDEX_BYTES })(req, res, (err) => {
+      if (err) {
+        releaseUploadSlot();
+        const status = (err as { status?: number }).status === 413 ? 413 : 400;
+        res.status(status).json({
+          code: status === 413 ? 'CATALOG_SYNC_IMAGE_INDEX_TOO_LARGE' : 'CATALOG_SYNC_IMAGE_INDEX_BODY_INVALID',
+          message: status === 413 ? 'Az image-index túllépi a 20 MiB korlátot.' : 'Az image-index JSON nem olvasható.'
+        });
+        return;
+      }
+      next();
+    });
+  }, async (req: Request, res: Response) => {
+    const releaseUploadSlot = uploadSlotReleases.get(req) || (() => {});
+    const deadline = AbortSignal.timeout(IMAGE_INDEX_VERIFY_TIMEOUT_MS);
+    try {
+      const syncId = String(req.params.syncId || '');
+      if (!CATALOG_SYNC_UUID_PATTERN.test(syncId)) {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_ID_INVALID', message: 'Érvénytelen syncId.' });
+        return;
+      }
+      const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      let index: any;
+      try { index = JSON.parse(raw.toString('utf8')); } catch {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index nem érvényes JSON.' });
+        return;
+      }
+      if (!index || index.format !== 'belyegtar-image-index' || index.version !== 1 || !Array.isArray(index.images) || index.images.length > MAX_CATALOG_IMAGES) {
+        res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index formátuma vagy elemszáma érvénytelen.' });
+        return;
+      }
+
+      const active = await storage.get('catalog/manifest.json', deadline);
+      const parentVersion = parseActiveCatalogVersion(active?.body || null);
+      const suppliedParent = String(req.get('x-catalog-parent-version') || '');
+      const suppliedEtag = String(req.get('x-catalog-parent-etag') || '');
+      if (suppliedParent !== String(parentVersion) || suppliedEtag !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott az image-index feltöltése előtt.' });
+        return;
+      }
+      const version = parentVersion + 1;
+      const prefix = `catalog/versions/${version}/${syncId}/images/`;
+      const ids = new Set<string>();
+      const objectMetadata = new Map<string, { sha256: string; mimeType: string; size: number }>();
+      let totalBytes = 0;
+      for (const entry of index.images) {
+        if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id || entry.id.length > 200 ||
+          typeof entry.stampUuid !== 'string' || !CATALOG_SYNC_UUID_PATTERN.test(entry.stampUuid) ||
+          typeof entry.stampId !== 'string' || !entry.stampId || entry.stampId.length > 200 ||
+          !['front', 'back'].includes(entry.side) || !['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(entry.mimeType) ||
+          !SHA256_PATTERN.test(String(entry.sha256 || '')) ||
+          !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > MAX_CATALOG_IMAGE_BYTES) {
+          res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index egyik képrekordja érvénytelen.' });
+          return;
+        }
+        const expectedKey = buildCatalogImageObjectKey(version, syncId, entry.sha256, entry.mimeType);
+        const existingObject = objectMetadata.get(expectedKey);
+        if (entry.objectKey !== expectedKey || !expectedKey.startsWith(prefix) || ids.has(entry.id) ||
+          (existingObject && (existingObject.sha256 !== entry.sha256 || existingObject.mimeType !== entry.mimeType || existingObject.size !== entry.size))) {
+          res.status(400).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'Az image-index duplikált azonosítót, nem engedélyezett objektumkulcsot vagy egymással ellentmondó közös objektumhivatkozást tartalmaz.' });
+          return;
+        }
+        ids.add(entry.id);
+        if (!existingObject) objectMetadata.set(expectedKey, { sha256: entry.sha256, mimeType: entry.mimeType, size: entry.size });
+        totalBytes += entry.size;
+        if (totalBytes > MAX_CATALOG_IMAGE_TOTAL_BYTES) {
+          res.status(413).json({ code: 'CATALOG_SYNC_IMAGE_TOTAL_TOO_LARGE', message: 'A képek összmérete meghaladja az 1 GiB korlátot.' });
+          return;
+        }
+      }
+
+      // Verify every referenced object against R2 before accepting the index.
+      const verifiedObjects = new Set<string>();
+      for (const entry of index.images) {
+        if (verifiedObjects.has(entry.objectKey)) continue;
+        const stored = await storage.get(entry.objectKey, deadline);
+        if (!stored || stored.body.length !== entry.size || sha256(stored.body) !== entry.sha256) {
+          throw new Error('CATALOG_SYNC_IMAGE_READBACK_MISMATCH');
+        }
+        verifiedObjects.add(entry.objectKey);
+      }
+
+      // Verification can take minutes for a large index. Re-read the parent
+      // immediately before publishing the index to avoid accepting a stale parent.
+      const latest = await storage.get('catalog/manifest.json', deadline);
+      const latestVersion = parseActiveCatalogVersion(latest?.body || null);
+      if (latestVersion !== parentVersion || (latest?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus verziója megváltozott az image-index ellenőrzése közben.' });
+        return;
+      }
+
+      const canonicalIndex = {
+        format: 'belyegtar-image-index',
+        version: 1,
+        syncId,
+        catalogVersion: version,
+        imageCount: index.images.length,
+        totalBytes,
+        images: index.images
+      };
+      const indexBody = Buffer.from(JSON.stringify(canonicalIndex));
+      const indexHash = sha256(indexBody);
+      const indexKey = `catalog/versions/${version}/${syncId}/image-index.json`;
+      try {
+        await storage.put(indexKey, indexBody, 'application/json', { ifNoneMatch: true }, deadline);
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CATALOG_SYNC_VERSION_CONFLICT') throw error;
+      }
+      const storedIndex = await storage.get(indexKey, deadline);
+      if (!storedIndex || storedIndex.body.length !== indexBody.length || sha256(storedIndex.body) !== indexHash) {
+        throw new Error('CATALOG_SYNC_IMAGE_INDEX_READBACK_MISMATCH');
+      }
+      res.json({
+        ok: true,
+        syncId,
+        version,
+        imageCount: index.images.length,
+        totalBytes,
+        objectKey: indexKey,
+        sha256: indexHash,
+        bytes: indexBody.length
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const conflict = message === 'CATALOG_SYNC_VERSION_CONFLICT';
+      const invalidManifest = message === 'CATALOG_SYNC_MANIFEST_INVALID';
+      res.status(conflict ? 409 : invalidManifest ? 503 : 502).json({
+        code: conflict ? 'CATALOG_SYNC_VERSION_CONFLICT' : invalidManifest ? 'CATALOG_SYNC_MANIFEST_INVALID' : 'CATALOG_SYNC_IMAGE_INDEX_VERIFY_FAILED',
+        message: conflict ? 'A távoli katalógus verziója megváltozott; indíts új szinkronizálást.' :
+          invalidManifest ? 'A távoli katalógus manifestje sérült vagy nem támogatott.' :
+          'Az image-index feltöltése vagy valamelyik hivatkozott kép visszaellenőrzése nem sikerült.'
+      });
+    } finally {
+      releaseUploadSlot();
+    }
+  });
+
 }
