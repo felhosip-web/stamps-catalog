@@ -111,3 +111,16 @@ test('SYNC-SQL-03: rejects missing identifiers and duplicate UUIDs rather than d
     writer.abort();
   }
 });
+
+import { hasMatchingStampIdentity } from '../catalog-image-relations.js';
+
+test('SYNC-SQL-04: rejects an image whose stamp ID and UUID belong to different records', () => {
+  const identities = new Map([
+    ['B0001', '123e4567-e89b-42d3-a456-426614174001'],
+    ['B0002', '123e4567-e89b-42d3-a456-426614174002']
+  ]);
+  assert.equal(hasMatchingStampIdentity('B0001', '123e4567-e89b-42d3-a456-426614174001', identities), true);
+  assert.equal(hasMatchingStampIdentity('B0001', '123e4567-e89b-42d3-a456-426614174002', identities), false);
+  assert.equal(hasMatchingStampIdentity('B0003', '123e4567-e89b-42d3-a456-426614174001', identities), false);
+  assert.equal(hasMatchingStampIdentity('B0001', '', identities), false);
+});
