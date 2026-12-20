@@ -122,7 +122,7 @@ export function isSqliteDatabase(data: Buffer): boolean {
     data.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER);
 }
 
-async function validateCatalogSnapshotDatabase(
+export async function validateCatalogSnapshotDatabase(
   database: Buffer,
   expectedRecordCount: number,
   imageIndex: { images: Array<{ stampId: string; stampUuid: string }> }
