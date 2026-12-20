@@ -194,12 +194,13 @@ test('SYNC-FE-14: exports SQLite, stages the image index, then activates with th
     else globalThis.Worker = previousWorker;
   });
 
-  const syncId = '123e4567-e89b-42d3-a456-426614174000';
+  let syncId = '';
   const client = createCatalogSyncClient({
     fetchImpl: async (url, options) => {
       calls.push({ url, options });
       if (url === '/api/catalog-sync/status') return jsonResponse({ activeVersion: null, etag: null });
       if (url.startsWith('/api/catalog-sync/image-index/')) {
+        syncId = url.split('/').at(-1);
         return jsonResponse({ ok: true, syncId, version: 1, imageCount: 0 });
       }
       if (url === '/api/catalog-sync/run') {
