@@ -298,8 +298,13 @@ export function registerCatalogSyncRoutes(
   }, async (req: Request, res: Response) => {
     const syncDeadline = AbortSignal.timeout(SYNC_TOTAL_TIMEOUT_MS);
     let manifestActivationAttempted = false;
-    const syncId = randomUUID();
+    const suppliedSyncId = String(req.get('x-catalog-sync-id') || '');
+    const syncId = CATALOG_SYNC_UUID_PATTERN.test(suppliedSyncId) ? suppliedSyncId : '';
     try {
+      if (!syncId) {
+        res.status(400).json({ code: 'CATALOG_SYNC_SYNC_ID_REQUIRED', message: 'Hiányzó vagy érvénytelen közös szinkronazonosító.' });
+        return;
+      }
       const database = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (!database.length) {
         res.status(400).json({ code: 'CATALOG_SYNC_EXPORT_REQUIRED', message: 'A kliensoldali IndexedDB → SQLite export még nincs bekötve. A helyi katalógus változatlan maradt.' });
@@ -331,7 +336,40 @@ export function registerCatalogSyncRoutes(
         return;
       }
       const version = (parentVersion || 0) + 1;
+      // The database is not allowed to become active unless the matching image
+      // index was staged and verified under this exact version + syncId.
+      const imageIndexKey = `catalog/versions/${version}/${syncId}/image-index.json`;
+      const stagedIndex = await storage.get(imageIndexKey, syncDeadline);
+      if (!stagedIndex) {
+        res.status(409).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_REQUIRED', message: 'A képek és az image-index feltöltése nem teljes; a korábbi katalógus maradt aktív.' });
+        return;
+      }
+      let imageIndex: any;
+      try { imageIndex = JSON.parse(stagedIndex.body.toString('utf8')); } catch {
+        res.status(503).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_INVALID', message: 'A feltöltött image-index sérült; a korábbi katalógus maradt aktív.' });
+        return;
+      }
+      if (!imageIndex || imageIndex.format !== 'belyegtar-image-index' || imageIndex.version !== 1 ||
+        imageIndex.syncId !== syncId || imageIndex.catalogVersion !== version ||
+        !Array.isArray(imageIndex.images) || imageIndex.imageCount !== imageIndex.images.length ||
+        imageIndex.images.length > MAX_CATALOG_IMAGES) {
+        res.status(409).json({ code: 'CATALOG_SYNC_IMAGE_INDEX_MISMATCH', message: 'Az image-index nem ehhez a katalógusverzióhoz vagy szinkronizáláshoz tartozik.' });
+        return;
+      }
+      const latestBeforeWrite = await storage.get('catalog/manifest.json', syncDeadline);
+      if ((latestBeforeWrite?.etag || '') !== (active?.etag || '')) {
+        res.status(409).json({ code: 'CATALOG_SYNC_VERSION_CONFLICT', message: 'A távoli katalógus időközben megváltozott; az új verzió nem lett aktiválva.' });
+        return;
+      }
       const manifest = buildCatalogManifest({ version, parentVersion, database, recordCount: Number(recordCountHeader), syncId });
+      manifest.imageCount = imageIndex.images.length;
+      (manifest as any).imageIndex = {
+        key: imageIndexKey,
+        sha256: sha256(stagedIndex.body),
+        bytes: stagedIndex.body.length,
+        imageCount: imageIndex.images.length,
+        totalBytes: Number(imageIndex.totalBytes) || 0
+      };
       const finalKey = `catalog/versions/${version}/${syncId}/catalog.sqlite`;
       await storage.put(finalKey, database, 'application/vnd.sqlite3', undefined, syncDeadline);
       const uploaded = await storage.get(finalKey, syncDeadline);
