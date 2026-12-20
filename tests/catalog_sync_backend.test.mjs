@@ -159,3 +159,46 @@ test('SYNC-BE-09: upload slot is reserved before request-body buffering', async 
   controller.abort();
   await first;
 });
+
+
+test('SYNC-BE-10: image body buffering shares the single admission slot with SQLite uploads', async (t) => {
+  const app = express();
+  registerCatalogSyncRoutes(app, {
+    R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'key', R2_SECRET_ACCESS_KEY: 'secret',
+    R2_BUCKET_NAME: 'catalog', CATALOG_SYNC_ACCESS_TOKEN: token
+  }, async () => { throw new Error('incomplete image upload must not contact R2'); });
+  const server = app.listen(0);
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const controller = new AbortController();
+  const stream = new ReadableStream({
+    start(streamController) {
+      streamController.enqueue(Uint8Array.from([0xff, 0xd8, 0xff]));
+    }
+  });
+  const firstRequestArrived = new Promise((resolve) => server.once('request', resolve));
+  const first = fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/images/123e4567-e89b-42d3-a456-426614174000/${'a'.repeat(64)}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+    body: stream,
+    duplex: 'half',
+    signal: controller.signal
+  }).catch(() => undefined);
+
+  await firstRequestArrived;
+  const second = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' },
+    body: Buffer.alloc(0)
+  });
+  assert.equal(second.status, 409);
+  assert.equal((await second.json()).code, 'CATALOG_SYNC_BUSY');
+  controller.abort();
+  await first;
+});
