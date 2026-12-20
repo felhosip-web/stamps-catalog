@@ -167,3 +167,54 @@ test('SYNC-FE-13: reports probe network failures without referencing request-onl
     code: 'CATALOG_SYNC_NETWORK_UNAVAILABLE'
   });
 });
+
+
+test('SYNC-FE-14: exports SQLite, stages the image index, then activates with the same syncId', async (t) => {
+  const previousWorker = globalThis.Worker;
+  const calls = [];
+  globalThis.Worker = class {
+    postMessage() {
+      queueMicrotask(() => this.onmessage?.({
+        data: {
+          type: 'result',
+          result: {
+            database: new Blob([Uint8Array.from([83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0, ...new Array(100).fill(0)])], { type: 'application/vnd.sqlite3' }),
+            imageRecords: [],
+            imageIndex: {},
+            recordCount: 0,
+            imageCount: 0
+          }
+        }
+      }));
+    }
+    terminate() {}
+  };
+  t.after(() => {
+    if (previousWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previousWorker;
+  });
+
+  const syncId = '123e4567-e89b-42d3-a456-426614174000';
+  const client = createCatalogSyncClient({
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      if (url === '/api/catalog-sync/status') return jsonResponse({ activeVersion: null, etag: null });
+      if (url.startsWith('/api/catalog-sync/image-index/')) {
+        return jsonResponse({ ok: true, syncId, version: 1, imageCount: 0 });
+      }
+      if (url === '/api/catalog-sync/run') {
+        return jsonResponse({ ok: true, syncId, version: 1, recordCount: 0 });
+      }
+      throw new Error('Unexpected endpoint: ' + url);
+    }
+  });
+  client.setAccessToken(VALID_TOKEN);
+  const result = await client.sync();
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].url, `/api/catalog-sync/image-index/${syncId}`);
+  assert.equal(calls[2].url, '/api/catalog-sync/run');
+  assert.equal(calls[2].options.headers['x-catalog-sync-id'], syncId);
+  assert.equal(calls[2].options.headers['x-catalog-record-count'], '0');
+  assert.ok(calls[2].options.body instanceof Blob);
+});
