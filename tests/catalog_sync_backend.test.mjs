@@ -78,7 +78,11 @@ test('SYNC-BE-06: empty sync request is rejected and cannot be reported as succe
   assert.ok(address && typeof address === 'object');
   const response = await fetch(`http://127.0.0.1:${address.port}/api/catalog-sync/run`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.sqlite3' }
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/vnd.sqlite3',
+      'x-catalog-sync-id': '123e4567-e89b-42d3-a456-426614174000'
+    }
   });
   assert.equal(response.status, 400);
   assert.equal((await response.json()).code, 'CATALOG_SYNC_EXPORT_REQUIRED');
