@@ -186,13 +186,65 @@ export function createCatalogSyncClient({ fetchImpl = globalThis.fetch } = {}) {
     };
   }
 
+  async function sync({ onProgress = null, signal = null } = {}) {
+    let snapshot;
+    try {
+      snapshot = await exportCatalogSqliteSnapshot({
+        signal,
+        onProgress: (progress) => {
+          try { onProgress?.({ stage: 'database-export', ...progress }); } catch {}
+        }
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: error?.name === 'AbortError' ? 'CATALOG_SYNC_ABORTED' : 'CATALOG_SYNC_EXPORT_FAILED',
+        message: error instanceof Error ? error.message : 'A helyi katalógus exportja nem sikerült.'
+      };
+    }
+
+    const assets = await uploadImageAssets(snapshot, { onProgress, signal });
+    if (!assets.ok) return assets;
+
+    const data = snapshot.database;
+    if (!(data instanceof Blob) || !data.size) {
+      return { ok: false, code: 'CATALOG_SYNC_EXPORT_INVALID', syncId: assets.data.syncId };
+    }
+    const result = await request(SYNC_ENDPOINT, {
+      method: 'POST',
+      body: data,
+      signal,
+      headers: {
+        'Content-Type': 'application/vnd.sqlite3',
+        'x-catalog-sync-id': assets.data.syncId,
+        'x-catalog-record-count': String(snapshot.recordCount),
+        'if-match': assets.data.parentEtag || ''
+      }
+    });
+    if (!result.ok && result.code === 'CATALOG_SYNC_OUTCOME_UNKNOWN') {
+      const status = await request(STATUS_ENDPOINT, { method: 'GET', signal });
+      if (status.ok && status.data.activeSyncId === assets.data.syncId) {
+        return {
+          ok: true,
+          data: {
+            ...status.data,
+            syncId: assets.data.syncId,
+            version: status.data.activeVersion,
+            message: 'A katalógus aktiválása megtörtént; a szerverállapot visszaellenőrizve.'
+          }
+        };
+      }
+    }
+    return result;
+  }
+
   return {
     setAccessToken,
     clearAccessToken,
     hasAccessToken: () => Boolean(accessToken),
     probeAvailability,
     checkStatus: () => request(STATUS_ENDPOINT, { method: 'GET' }),
-    sync: () => request(SYNC_ENDPOINT, { method: 'POST' }),
+    sync,
     uploadImageAssets
   };
 }
